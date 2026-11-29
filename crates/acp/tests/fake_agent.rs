@@ -2939,3 +2939,241 @@ async fn steer_reports_a_failed_superseded_prompt_without_ending_the_turn() {
     );
     assert!(events.contains(&msg("2")), "{events:?}");
 }
+
+// ---- agy の子（invoke_subagent）の追従 ----
+
+/// test ごとの子の transcript の path（まだ作らない）。
+fn subagent_transcript(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "agent-chat-acp-host-subagent-{}-{tag}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("transcript.jsonl")
+}
+
+fn append_line(path: &std::path::Path, line: &Value) {
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+/// 実測（agy 1.5.19）の形の `invoke_subagent` の呼び出しと、即座に返る起動の結果。
+fn invoke_subagent_updates(id: &str, transcript: &std::path::Path) -> Vec<Value> {
+    let text = format!(
+        "Created the following subagent:\n{{\n  \"conversationId\": \"child-1\",\n  \"logAbsoluteUri\": \"file://{}\",\n  \"workspaceUris\": []\n}}\nThe subagent will send you a message when it has completed its task.",
+        transcript.display()
+    );
+    vec![
+        json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": "invoke_subagent",
+               "title": "Run invoke_subagent", "status": "in_progress",
+               "rawInput": {"Prompt": "調べて", "Role": "Researcher", "TypeName": "purple-haze"}}),
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "name": "invoke_subagent",
+               "status": "completed",
+               "content": [{"type": "content", "content": {"type": "text", "text": text}}]}),
+    ]
+}
+
+fn child_plan_with_tool() -> Value {
+    json!({"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+           "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20, "thinking": "読む",
+           "tool_calls": [{"name": "read_file", "args": {"Path": "\"/a\""}}]})
+}
+
+fn is_subagent_status(e: &E, want: &str) -> bool {
+    matches!(e, E::SubagentTask { status, .. } if status == want)
+}
+
+/// 親の turn が子を待たずに閉じても、子は running のまま追い続ける。transcript の追記が
+/// 子の発話として届き、send_message の結果で completed（summary 付き）になる。
+#[tokio::test]
+async fn invoke_subagent_is_followed_across_the_parent_turn() {
+    let transcript = subagent_transcript("live");
+    let mut updates = invoke_subagent_updates("s1", &transcript);
+    updates.push(agent_text("起動しました"));
+    let mut f = start(
+        vec![Script {
+            turns: [Turn {
+                updates,
+                ..Turn::default()
+            }]
+            .into(),
+            ..Script::default()
+        }],
+        HostOptions::default(),
+    );
+    f.host.submit("調べさせて", &[]).unwrap();
+    let events = f.until_turn_end().await;
+    let i = events
+        .iter()
+        .position(|e| matches!(e, E::ToolCall { id, .. } if id == "s1"))
+        .expect("ToolCall");
+    assert!(
+        matches!(&events[i + 1], E::SubagentTask { status, backgrounded: Some(true), description: Some(d), subagent_type: Some(t), .. }
+            if status == "running" && d == "Researcher" && t == "purple-haze"),
+        "{events:?}"
+    );
+    assert!(
+        matches!(&events[i + 2], E::SubagentMessage { role: agent_chat_protocol::SubagentRole::Prompt, text, .. } if text == "調べて")
+    );
+    assert!(
+        !events.iter().any(|e| is_subagent_status(e, "completed")),
+        "親の turn の終わりでは閉じない: {events:?}"
+    );
+
+    // turn の後に子が進む
+    append_line(&transcript, &child_plan_with_tool());
+    let events = f.until(|e| is_subagent_status(e, "running")).await;
+    assert!(
+        events.iter().any(|e| matches!(e, E::SubagentMessage { parent_tool_use_id, role: agent_chat_protocol::SubagentRole::Thinking, text } if parent_tool_use_id == "s1" && text == "読む")),
+        "{events:?}"
+    );
+    assert!(
+        // 進捗の task も background・名前・種別を毎回運ぶ。途中で attach した受け手は起動の task を
+        // 持たない（History は Subagent を控えない）ので、これが無いと Dock に出ない
+        matches!(events.last(), Some(E::SubagentTask { tool_uses: Some(1), total_tokens: Some(120), last_tool_name: Some(n),
+            backgrounded: Some(true), description: Some(d), subagent_type: Some(t), .. })
+            if n == "read_file" && d == "Researcher" && t == "purple-haze"),
+        "{events:?}"
+    );
+
+    append_line(
+        &transcript,
+        &json!({"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "tool_calls": [{"name": "send_message", "args": {"Message": "\"報告です\"", "Recipient": "\"p\""}}]}),
+    );
+    append_line(
+        &transcript,
+        &json!({"step_index": 6, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                "content": "Created At: x\nCompleted At: y\nMessage sent to \"p\"."}),
+    );
+    let events = f.until(|e| is_subagent_status(e, "completed")).await;
+    assert!(
+        matches!(events.last(), Some(E::SubagentTask { summary: Some(s), tool_uses: Some(2), .. }) if s == "報告です"),
+        "{events:?}"
+    );
+}
+
+/// 中断で子の追従もやめ、completed で閉じる（Dock に走ったままの子を残さない）。
+#[tokio::test]
+async fn interrupt_closes_followed_subagent() {
+    let transcript = subagent_transcript("interrupt");
+    append_line(&transcript, &child_plan_with_tool());
+    let mut f = start(
+        vec![Script {
+            turns: [Turn {
+                updates: invoke_subagent_updates("s2", &transcript),
+                wait_cancel: true,
+                ..Turn::default()
+            }]
+            .into(),
+            ..Script::default()
+        }],
+        HostOptions::default(),
+    );
+    f.host.submit("go", &[]).unwrap();
+    f.until(|e| matches!(e, E::ToolCallUpdate { tool_use_id, .. } if tool_use_id == "s2"))
+        .await;
+    f.host.interrupt().unwrap();
+    let events = f.until(|e| is_subagent_status(e, "completed")).await;
+    assert!(
+        matches!(events.last(), Some(E::SubagentTask { parent_tool_use_id, tool_uses: Some(1), .. }) if parent_tool_use_id == "s2"),
+        "読み残しを読んでから閉じる: {events:?}"
+    );
+    f.until_turn_end().await;
+}
+
+/// send_message を使わずに終わる子: 最後の応答（tool_calls 無し）で止まった後、親が次の
+/// 発話を流し始めたら completed（summary = 最後の応答）。親の event より先に出す。
+#[tokio::test]
+async fn parent_activity_closes_child_that_ended_without_send_message() {
+    let transcript = subagent_transcript("idle");
+    let mut f = start(
+        vec![Script {
+            turns: [
+                Turn {
+                    updates: invoke_subagent_updates("s3", &transcript),
+                    ..Turn::default()
+                },
+                Turn {
+                    updates: vec![agent_text("子から返事が来ました")],
+                    ..Turn::default()
+                },
+            ]
+            .into(),
+            ..Script::default()
+        }],
+        HostOptions::default(),
+    );
+    f.host.submit("go", &[]).unwrap();
+    f.until_turn_end().await;
+    append_line(
+        &transcript,
+        &json!({"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "content": "終わりました"}),
+    );
+    f.until(|e| matches!(e, E::SubagentMessage { text, .. } if text == "終わりました"))
+        .await;
+    // 子が止まってから quiet（1.5 秒）を過ぎた後に、親が動く
+    tokio::time::sleep(agent_chat_acp::subagent::DEFAULT_QUIET + Duration::from_millis(200)).await;
+    f.host.submit("next", &[]).unwrap();
+    let events = f.until_turn_end().await;
+    let done = events
+        .iter()
+        .position(|e| is_subagent_status(e, "completed"))
+        .unwrap_or_else(|| panic!("{events:?}"));
+    let reply = events
+        .iter()
+        .position(|e| *e == msg("子から返事が来ました"))
+        .unwrap();
+    assert!(done < reply, "{events:?}");
+    assert!(
+        matches!(&events[done], E::SubagentTask { summary: Some(s), .. } if s == "終わりました")
+    );
+}
+
+/// 過去の会話の再生（load）の子は transcript を追わない。控えには tool 行だけが残る
+/// （History は Subagent の event を控えない — 揮発の表示）。
+#[tokio::test]
+async fn replayed_invoke_subagent_is_not_followed() {
+    let transcript = subagent_transcript("replay");
+    append_line(&transcript, &child_plan_with_tool());
+    let mut f = start(
+        vec![Script {
+            replay: invoke_subagent_updates("s4", &transcript),
+            ..Script::default()
+        }],
+        resume("old-1"),
+    );
+    let history = f.host.history().await.unwrap();
+    // 再生は起きている（tool 行が控えに入った）
+    assert!(
+        history
+            .events
+            .iter()
+            .any(|e| matches!(e, E::ToolCall { id, .. } if id == "s4")),
+        "{:?}",
+        history.events
+    );
+    assert!(
+        history
+            .events
+            .iter()
+            .any(|e| matches!(e, E::ToolCallUpdate { tool_use_id, .. } if tool_use_id == "s4")),
+        "{:?}",
+        history.events
+    );
+    // 追っていれば 150ms ごとに transcript の step が流れてくる
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    while let Ok(e) = f.events.try_recv() {
+        assert!(
+            !matches!(e, E::SubagentMessage { .. } | E::SubagentTask { .. }),
+            "再生の子を追っている: {e:?}"
+        );
+    }
+}

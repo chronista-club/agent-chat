@@ -326,6 +326,7 @@ pub struct HistorySnapshot {
 | `agent_thought_chunk` | `ThoughtChunk` |
 | `tool_call` | `ToolCall`。status が completed / failed なら `ToolCallUpdate` も続ける（load の流れはこの形で来る） |
 | `tool_call_update` | `ToolCallUpdate`（content の text と diff）。開始を見ていなければ `ToolCall` を補う |
+| `tool_call` / `tool_call_update` の `invoke_subagent`（agy） | `ToolCall` の直後に `SubagentTask`（running・background）と `SubagentMessage`（Prompt）。completed の結果から子の transcript を読み、host が追う（下の「agy の子」） |
 | `plan` | `Plan` |
 | `available_commands_update` | `SessionInit` を出し直す。turn 中は終わりまで保留（VP design 88 §6.3） |
 | `usage_update` | 状態に持ち、`TurnCompleted` に載せる |
@@ -538,3 +539,36 @@ SDK は 5.6.1（default features 無効）に更新するが、接続は引き�
 
 検証入口: `crates/acp/tests/fake_agent.rs`、`elicitation.rs`、`stabilized.rs`。
 実 CLI の新バージョンで質問カードを操作する確認は、アプリ統合後に別途行う。
+
+## agy の子（`invoke_subagent`）を Subagent 表示に写す
+
+claude は子の発話も進捗も親の stream に混ぜて流すが、agy は流さない。親に出るのは `invoke_subagent` の
+呼び出しと、子の完了を待たずに返る「起動した」結果（`Created the following subagent: {conversationId, logAbsoluteUri, …}`）
+だけ。子の中身は `logAbsoluteUri` の `transcript.jsonl` に 1 行 1 step で追記される。実装は `crates/acp/src/subagent.rs`。
+
+実測で決めたこと（ACP の update の形は agy 1.5.19 での lead の実測。transcript の中身は 2026-11-28 の実物 = 親 `104941a7…` の step 2001〜2006 と子 `039c446e…`。transcript には agy の version が残らない）:
+
+- **親の turn は子を待たない**。親は起動の直後に turn を閉じ、子の報告は数分後に親の次の turn で届く。
+  だから host は子の追従を**親の turn を跨いで**続け、turn の終わりでは閉じない
+- 子の完了は 3 通りで閉じる:
+  1. 子が `send_message` を呼び、その結果（`Message sent to …`）が来た — summary は送った本文
+  2. 親に次の動き（翻訳して event が出る update、または親の turn の終わり）があり、子が `tool_calls` の無い
+     `PLANNER_RESPONSE` のまま `subagent::DEFAULT_QUIET`（1.5 秒）以上止まっている — summary はその応答。
+     親が動いた時点で quiet に届いていなければ印を付け、quiet を過ぎた後の poll で閉じる（子が新しい行を
+     書いたら印は消す）。`tool_calls` の無い応答だけでは
+     閉じない: background の command を待つ途中にも出る（子 step 49）
+  3. 親の中断・接続の終了（停止・立て直し・engine の終了）— 読み残しを読んでから completed
+- transcript が 60 秒現れなければ failed で閉じる（Dock に幽霊を残さない）
+- `args` の値は JSON の文字列で二重に包まれている（`"\"purple-haze\""`）。剥がして読む。長い値は切り詰められ、閉じの `"` が無いまま改行 + `<truncated N bytes>` が付く（子 step 51）。読める所まで剥がして省略を添える
+- 進捗の `total_tokens` は直近の step の `input + cache_read + output`（その時点の context の大きさ）。累計ではない
+- load の再生の子は transcript を追わない。子の event は `History` が控えない（Subagent は揮発の表示）ので、
+  再生では子の入れ子と Dock は出ず、tool 行だけが残る（claude の子と同じ）。子の追従の途中で `attach` した受け手も、
+  attach の時点では tool 行だけ。入れ子は子の次の step から、Dock は次の進捗（tool の回数・token・最後の tool が
+  変わる応答の step）から出る（進捗の `SubagentTask` は名前・種別・background を毎回運ぶので、起動の task を
+  見ていない受け手の Dock にも出る）。background の command を待っている間に attach し、次の応答が
+  `send_message` だった子は、running として Dock に出ないまま閉じる
+- transcript は host の命令のループが 150 ms ごとに読む（別 task にしない: 送信の順を親の event と
+  同じ task の中で決められ、中断・接続の終了の時に同期で読み切ってから閉じられる）
+
+まだ分からないこと: 子が親に「指示を仰ぐ」`send_message` を送った後に続きを走らせる場合、1 で閉じた後の
+step は表示されない（実測で見ていない）。

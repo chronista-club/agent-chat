@@ -8,6 +8,7 @@ pub mod history;
 pub mod host;
 pub mod permission;
 pub mod session_meta;
+pub mod subagent;
 pub mod translate;
 
 pub use config::{AcpConfigChoice, AcpConfigOption, AcpConfigView};

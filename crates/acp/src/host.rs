@@ -38,6 +38,7 @@ use crate::session_meta::{
     extract_available_commands, extract_current_mode, extract_init_commands, extract_session_meta,
     extract_usage_update,
 };
+use crate::subagent::TranscriptTail;
 use crate::translate::AcpTranslator;
 
 /// stderr の 1 行として溜める上限。超えたら改行を待たずに渡す。
@@ -49,6 +50,8 @@ const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// 保持する stderr の末尾の大きさ。
 const STDERR_TAIL_BYTES: usize = 4096;
 const EVENT_CAPACITY: usize = 1024;
+/// agy の子（`invoke_subagent`）の transcript を読みに行く間隔。
+const SUBAGENT_POLL: Duration = Duration::from_millis(150);
 
 /// 起動の文脈。どの CLI をどう起動するかはアプリが決める。
 #[derive(Debug, Clone)]
@@ -962,6 +965,8 @@ async fn run_connection(
             // 知らせてから畳む。stop() / restart() は EngineExited を出さないので、これが UI に
             // とって唯一の合図になる。
             conn.cancel_elicitations(Some(ctx));
+            // 追っていた子も閉じる（立て直しの後の接続は、この子を知らない）。
+            conn.finish_subagents(ctx);
             Ok(exit)
         })
         .await;
@@ -991,6 +996,9 @@ struct Connection {
     /// 最初の中断で立て、turn の終わりで下ろす。
     cancel_deadline: Option<tokio::time::Instant>,
     initializing: bool,
+    /// 追っている agy の子（`invoke_subagent`）の transcript。親の turn を跨いで追う
+    /// （agy は子の完了を待たずに親の turn を閉じる）。閉じるのは子の完了・中断・接続の終了。
+    subagents: Vec<TranscriptTail>,
     pending_elicitations: HashMap<
         String,
         (
@@ -1085,6 +1093,7 @@ async fn establish(
         init_deferred: false,
         cancel_deadline: None,
         initializing: true,
+        subagents: Vec::new(),
         pending_elicitations: HashMap::new(),
     };
     {
@@ -1184,6 +1193,10 @@ impl Connection {
         let (config_tx, mut config_rx) = mpsc::unbounded_channel::<ConfigSet>();
         // 応答を待っている設定の切替の数。待ちがある間は立て直さない（結果が分からなくなる）。
         let mut config_pending = 0usize;
+        // 子の transcript を読む間隔。loop を回るたびに作り直す sleep だと、engine の流れが
+        // 間隔より細かく届く間は一度も発火しないので、loop の外に持つ。
+        let mut subagent_poll = tokio::time::interval(SUBAGENT_POLL);
+        subagent_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let cancel_deadline = self.cancel_deadline;
             tokio::select! {
@@ -1248,6 +1261,8 @@ impl Connection {
                     }
                     Some(Command::Interrupt) => {
                         self.cancel_elicitations(Some(ctx));
+                        // 止めたら子の追従もやめる（Dock に走ったままの子を残さない）。
+                        self.finish_subagents(ctx);
                         // 待たせていた発話も捨てる。止めたのに次の発話が走り出さないように
                         // （VP の codex / vpcode / 手書きの ACP の host と同じ）。捨てた発話は
                         // まだ送っていないので、控えにも入っていない。
@@ -1305,6 +1320,9 @@ impl Connection {
                         }
                     }
                 },
+                _ = subagent_poll.tick(), if !self.subagents.is_empty() => {
+                    self.poll_subagents(ctx);
+                }
                 () = cx.incoming_closed() => {
                     return Exit::Dead("engine の出力が閉じました".to_string());
                 }
@@ -1461,11 +1479,31 @@ impl Connection {
             }
             return;
         }
-        for event in self.translator.ingest(update) {
-            if replay {
-                ctx.shared().history.push(event);
-                continue;
+        let events = self.translator.ingest(update);
+        let launches = self.translator.take_launches();
+        if replay {
+            // 過去の会話の子の transcript は追わない（launches は捨てる）。子の event は控えに
+            // 入れても History が落とすので（Subagent は揮発の表示）、再生では tool 行だけが残る。
+            let mut shared = ctx.shared();
+            for event in events {
+                shared.history.push(event);
             }
+            return;
+        }
+        // 親に動きがあった: 子が tool_calls の無い応答のまま止まっていれば、その子は終わった
+        // （agy は子の最後の応答を親に配送し、親が次を始める）。親の event より先に出す。
+        if !events.is_empty() {
+            self.note_parent_activity(ctx);
+        }
+        for launch in launches {
+            tracing::debug!(
+                conversation = %launch.conversation_id,
+                transcript = %launch.transcript.display(),
+                "agy の子の transcript を追い始める"
+            );
+            self.subagents.push(TranscriptTail::new(&launch));
+        }
+        for event in events {
             // host が出した発話の写し。UI は送信の時に表示済みで、控えにも入れてある。
             if self.in_turn() && matches!(event, ConversationEvent::UserMessage { .. }) {
                 continue;
@@ -1474,6 +1512,35 @@ impl Connection {
             let mut shared = ctx.shared();
             shared.history.push(event.clone());
             ctx.emit(event);
+        }
+    }
+
+    /// 追っている子の transcript を読み、新しい step を出す。閉じた子は外す。
+    fn poll_subagents(&mut self, ctx: &Arc<Ctx>) {
+        for tail in &mut self.subagents {
+            for event in tail.poll() {
+                emit_recorded(ctx, event);
+            }
+        }
+        self.subagents.retain(|tail| !tail.is_done());
+    }
+
+    /// 親に動きがあった。止まっている子を閉じる（[`TranscriptTail::on_parent_activity`]）。
+    fn note_parent_activity(&mut self, ctx: &Arc<Ctx>) {
+        for tail in &mut self.subagents {
+            for event in tail.on_parent_activity() {
+                emit_recorded(ctx, event);
+            }
+        }
+        self.subagents.retain(|tail| !tail.is_done());
+    }
+
+    /// 子の追従をやめる。読み残しを出してから、まだ閉じていない子を completed で閉じる。
+    fn finish_subagents(&mut self, ctx: &Arc<Ctx>) {
+        for mut tail in self.subagents.drain(..) {
+            for event in tail.finish() {
+                emit_recorded(ctx, event);
+            }
         }
     }
 
@@ -1525,6 +1592,9 @@ impl Connection {
             return;
         }
         self.cancel_elicitations(Some(ctx));
+        // 親の turn の終わりも「親の動き」。子は閉じないが、tool_calls の無い応答で止まっている子は
+        // 印を付け、quiet を過ぎた poll で閉じる（turn を跨いだ追従は続ける）。
+        self.note_parent_activity(ctx);
         if let Err(e) = result {
             ctx.emit(ConversationEvent::Error {
                 message: e.to_string(),
@@ -1559,6 +1629,17 @@ impl Connection {
             ctx.emit(ConversationEvent::Error { message });
         }
     }
+}
+
+/// 控えへの追加と送信を同じ lock の中で行う（他の event と同じ通り道）。
+///
+/// ⚠️ 今の [`History`] は `SubagentTask` / `SubagentMessage` を控えない（揮発の表示として落とす）。
+/// なので子の追従の途中で `attach` した受け手には、それまでの子の発話も Dock の情報も届かず、
+/// 次の step から見える。claude の子も控えに残らないのと同じ扱い。
+fn emit_recorded(ctx: &Ctx, event: ConversationEvent) {
+    let mut shared = ctx.shared();
+    shared.history.push(event.clone());
+    ctx.emit(event);
 }
 
 impl Drop for Connection {
