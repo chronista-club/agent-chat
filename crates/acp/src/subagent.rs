@@ -10,7 +10,7 @@
 //! - [`parse_launch`]: 結果の本文から子の会話 id と transcript の path を取り出す
 //! - [`TranscriptTail`]: transcript を末尾まで読み進め、新しい step を event にする
 //!
-//! ## 実測（agy 1.5.19、2026-11-28〜29）
+//! ## 実測（ACP の update の形は agy 1.5.19、transcript は 2026-11-28 の実物 — 親 `104941a7` / 子 `039c446e`）
 //!
 //! - 親の turn は子の完了を待たない。`invoke_subagent` の直後に親は turn を閉じ、子の報告は
 //!   数分後に親の次の turn として届く。だから子の追従は親の turn を跨いで続ける

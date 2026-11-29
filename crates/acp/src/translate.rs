@@ -714,7 +714,7 @@ mod tests {
         assert!(tr.ingest_user_chunk(&image).is_none());
     }
 
-    /// agy の `invoke_subagent`（実測 1.5.19 の形）: ToolCall の直後に子の開始、完了の結果から
+    /// agy の `invoke_subagent`（agy 1.5.19 で実測した update の形）: ToolCall の直後に子の開始、完了の結果から
     /// 子の transcript を取り出す。終わりの update が name / title を運ばなくても読む。
     #[test]
     fn invoke_subagent_emits_launch_and_collects_transcript() {

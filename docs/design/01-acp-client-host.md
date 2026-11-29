@@ -546,7 +546,7 @@ claude は子の発話も進捗も親の stream に混ぜて流すが、agy は�
 呼び出しと、すぐ返る「起動した」結果（`Created the following subagent: {conversationId, logAbsoluteUri, …}`）
 だけ。子の中身は `logAbsoluteUri` の `transcript.jsonl` に 1 行 1 step で追記される。実装は `crates/acp/src/subagent.rs`。
 
-実測（agy 1.5.19、2026-11-28〜29、親 `104941a7…` step 2001〜2006 / 子 `039c446e…`）で決めたこと:
+実測で決めたこと（ACP の update の形は agy 1.5.19 での lead の実測。transcript の中身は 2026-11-28 の実物 = 親 `104941a7…` の step 2001〜2006 と子 `039c446e…`。transcript には agy の version が残らない）:
 
 - **親の turn は子を待たない**。親は起動の直後に turn を閉じ、子の報告は数分後に親の次の turn で届く。
   だから host は子の追従を**親の turn を跨いで**続け、turn の終わりでは閉じない
