@@ -20,7 +20,7 @@
 //! | `tool_call` / `tool_call_update` の `invoke_subagent`（agy） | `ToolCall` の直後に `SubagentTask`（running・background）+ `SubagentMessage`（Prompt）。completed の結果から読んだ子の transcript は [`AcpTranslator::take_launches`]（追うのは host、[`crate::subagent`]） |
 //! | その他（usage_update / session_info_update / available_commands_update / x.ai 拡張等） | 無視（メタ情報は host 側で処理、知らない通知は読み飛ばす） |
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use agent_chat_protocol::{ConversationEvent, PlanEntry};
 
@@ -139,9 +139,9 @@ pub struct AcpTranslator {
     started_tools: HashSet<String>,
     /// 直前の `user_message_chunk` の `messageId`。会話の中身の update が挟まったら消す。
     last_user_message_id: Option<String>,
-    /// `invoke_subagent`（agy の子の起動）と分かった toolCallId。終わりの update が name / title を
-    /// 運ばなくても、結果から子の transcript を読めるように控える。
-    subagent_tools: HashSet<String>,
+    /// `invoke_subagent`（agy の子の起動）と分かった toolCallId と、その子の名前・種別。終わりの
+    /// update が name / title / input を運ばなくても、結果から子の transcript を読めるように控える。
+    subagent_tools: HashMap<String, (Option<String>, Option<String>)>,
     /// 結果から読めた子の起動（[`Self::take_launches`] で host が受け取る）。
     launches: Vec<SubagentLaunch>,
 }
@@ -178,19 +178,27 @@ impl AcpTranslator {
     ) {
         if subagent::is_invoke_subagent(update) {
             out.extend(subagent::launch_events(id, update, status));
-            self.subagent_tools.insert(id.to_string());
+            self.subagent_tools
+                .insert(id.to_string(), subagent::launch_identity(update));
         }
     }
 
     /// 終わった tool が `invoke_subagent` なら、結果の本文から子の起動を読んで控える。
     fn note_subagent_result(&mut self, id: &str, status: &str, result: &ConversationEvent) {
-        if !self.subagent_tools.remove(id) || status != "completed" {
+        let Some((description, subagent_type)) = self.subagent_tools.remove(id) else {
+            return;
+        };
+        if status != "completed" {
             return;
         }
         if let ConversationEvent::ToolCallUpdate { content, .. } = result
             && let Some(launch) = subagent::parse_launch(id, content)
         {
-            self.launches.push(launch);
+            self.launches.push(subagent::SubagentLaunch {
+                description,
+                subagent_type,
+                ..launch
+            });
         }
     }
 

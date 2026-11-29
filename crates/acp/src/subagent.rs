@@ -108,13 +108,8 @@ fn first_line(s: &str) -> String {
 ///
 /// `status` は update の status。failed / cancelled なら task も failed で出す。
 pub fn launch_events(id: &str, update: &serde_json::Value, status: &str) -> Vec<ConversationEvent> {
-    let input = update
-        .get("rawInput")
-        .filter(|v| v.is_object())
-        .or_else(|| update.get("args"));
-    let field = |key: &str| value_text(input.and_then(|i| i.get(key)));
-    let prompt = field("Prompt");
-    let description = field("Role").or_else(|| prompt.as_deref().map(first_line));
+    let (description, subagent_type) = launch_identity(update);
+    let prompt = launch_field(update, "Prompt");
     let task_status = if matches!(status, "failed" | "cancelled") {
         "failed"
     } else {
@@ -125,7 +120,7 @@ pub fn launch_events(id: &str, update: &serde_json::Value, status: &str) -> Vec<
         task_id: id.to_string(),
         status: task_status.to_string(),
         description,
-        subagent_type: field("TypeName"),
+        subagent_type,
         backgrounded: Some(true),
         last_tool_name: None,
         total_tokens: None,
@@ -143,6 +138,22 @@ pub fn launch_events(id: &str, update: &serde_json::Value, status: &str) -> Vec<
     out
 }
 
+/// `invoke_subagent` の input（`rawInput`、無ければ `args`）の field。
+fn launch_field(update: &serde_json::Value, key: &str) -> Option<String> {
+    let input = update
+        .get("rawInput")
+        .filter(|v| v.is_object())
+        .or_else(|| update.get("args"));
+    value_text(input.and_then(|i| i.get(key)))
+}
+
+/// 子の名前（`Role`、無ければ `Prompt` の先頭行）と種別（`TypeName`）。
+pub fn launch_identity(update: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let description = launch_field(update, "Role")
+        .or_else(|| launch_field(update, "Prompt").as_deref().map(first_line));
+    (description, launch_field(update, "TypeName"))
+}
+
 /// 子の起動の結果（`Created the following subagent: {…}`）から読んだもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentLaunch {
@@ -151,6 +162,10 @@ pub struct SubagentLaunch {
     pub conversation_id: String,
     /// 子の `transcript.jsonl`。
     pub transcript: PathBuf,
+    /// 親が付けた役名（`Role`）。進捗の `SubagentTask` にも毎回載せる。
+    pub description: Option<String>,
+    /// 子の種別（`TypeName`）。
+    pub subagent_type: Option<String>,
 }
 
 /// 結果の本文から子の会話 id と transcript の path を取り出す。JSON の前後に文があってよい。
@@ -168,6 +183,8 @@ pub fn parse_launch(parent_tool_use_id: &str, text: &str) -> Option<SubagentLaun
         parent_tool_use_id: parent_tool_use_id.to_string(),
         conversation_id,
         transcript,
+        description: None,
+        subagent_type: None,
     })
 }
 
@@ -237,6 +254,8 @@ fn truncate_chars(s: &str, max: usize) -> String {
 pub struct TranscriptTail {
     parent_tool_use_id: String,
     path: PathBuf,
+    description: Option<String>,
+    subagent_type: Option<String>,
     /// 読み終えた byte 数。
     offset: u64,
     /// 改行がまだ来ていない行の頭。
@@ -272,6 +291,8 @@ impl TranscriptTail {
         Self {
             parent_tool_use_id: launch.parent_tool_use_id.clone(),
             path: launch.transcript.clone(),
+            description: launch.description.clone(),
+            subagent_type: launch.subagent_type.clone(),
             offset: 0,
             partial: Vec::new(),
             started: now,
@@ -397,9 +418,11 @@ impl TranscriptTail {
             parent_tool_use_id: self.parent_tool_use_id.clone(),
             task_id: self.parent_tool_use_id.clone(),
             status: status.to_string(),
-            description: None,
-            subagent_type: None,
-            backgrounded: None,
+            // 起動の task と同じ名前・種別・background を毎回運ぶ。途中で attach した受け手は
+            // 起動の task を持たない（History は Subagent を控えない）ので、無いと Dock に出ない
+            description: self.description.clone(),
+            subagent_type: self.subagent_type.clone(),
+            backgrounded: Some(true),
             last_tool_name: self.last_tool_name.clone(),
             total_tokens: self.total_tokens,
             tool_uses: Some(self.tool_uses),
@@ -578,6 +601,8 @@ mod tests {
             parent_tool_use_id: "call_1".into(),
             conversation_id: "c1".into(),
             transcript: path.to_path_buf(),
+            description: None,
+            subagent_type: None,
         })
     }
 
@@ -662,6 +687,8 @@ mod tests {
                 transcript: PathBuf::from(
                     "/Users/me/My Dir/brain/039c446e/.system_generated/logs/transcript.jsonl"
                 ),
+                description: None,
+                subagent_type: None,
             })
         );
         assert_eq!(parse_launch("x", "completed"), None);

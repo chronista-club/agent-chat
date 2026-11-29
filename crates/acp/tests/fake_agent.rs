@@ -3034,7 +3034,11 @@ async fn invoke_subagent_is_followed_across_the_parent_turn() {
         "{events:?}"
     );
     assert!(
-        matches!(events.last(), Some(E::SubagentTask { tool_uses: Some(1), total_tokens: Some(120), last_tool_name: Some(n), .. }) if n == "read_file"),
+        // 進捗の task も background・名前・種別を毎回運ぶ。途中で attach した受け手は起動の task を
+        // 持たない（History は Subagent を控えない）ので、これが無いと Dock に出ない
+        matches!(events.last(), Some(E::SubagentTask { tool_uses: Some(1), total_tokens: Some(120), last_tool_name: Some(n),
+            backgrounded: Some(true), description: Some(d), subagent_type: Some(t), .. })
+            if n == "read_file" && d == "Researcher" && t == "purple-haze"),
         "{events:?}"
     );
 

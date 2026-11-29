@@ -563,7 +563,8 @@ claude は子の発話も進捗も親の stream に混ぜて流すが、agy は�
 - 進捗の `total_tokens` は直近の step の `input + cache_read + output`（その時点の context の大きさ）。累計ではない
 - load の再生の子は transcript を追わない。子の event は `History` が控えない（Subagent は揮発の表示）ので、
   再生や途中の `attach` では子の入れ子と Dock は出ず、tool 行だけが残る（claude の子と同じ）。途中で `attach` した
-  受け手には、次の step から見える
+  受け手には、次の step から見える（進捗の `SubagentTask` も名前・種別・background を毎回運ぶので、起動の task を
+  見ていない受け手の Dock にも出る）
 - transcript は host の命令のループが 150 ms ごとに読む（別 task にしない: 送信の順を親の event と
   同じ task の中で決められ、中断・接続の終了の時に同期で読み切ってから閉じられる）
 
