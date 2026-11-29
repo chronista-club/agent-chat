@@ -2,7 +2,7 @@
 //! [`ConversationEvent::SubagentMessage`] に写す。
 //!
 //! claude は子の発話も進捗も 1 本の stream に混ぜて流すが、agy（ACP）は流さない。親の stream に
-//! 出るのは `invoke_subagent` の呼び出しと、即座に返る「起動した」という結果だけ。子の中身は、
+//! 出るのは `invoke_subagent` の呼び出しと、子の完了を待たずに返る「起動した」という結果だけ（実測では 17 秒かかったこともある）。子の中身は、
 //! 結果に書かれた `logAbsoluteUri`（子の `transcript.jsonl`）に 1 行 1 step で追記される。
 //! 本 module はその両方を読む:
 //!
@@ -103,7 +103,7 @@ fn first_line(s: &str) -> String {
 /// 親の `invoke_subagent` の呼び出しから、子の開始を表す event を作る。
 ///
 /// - `SubagentTask`（status = running、background）: Dock に載せる。`invoke_subagent` の tool
-///   自体はすぐ completed になるので、background にしないと tool の完了と同時に Dock から消える
+///   自体は子の完了を待たずに completed になるので、background にしないと tool の完了と同時に Dock から消える
 /// - `SubagentMessage`（Prompt）: 親が子に渡した指示
 ///
 /// `status` は update の status。failed / cancelled なら task も failed で出す。
@@ -591,10 +591,10 @@ mod tests {
     // 実測の行の形（子 039c446e。thinking は子 039c446e には無く、005db474 などの PLANNER_RESPONSE にある）
     const SYSTEM: &str = r#"{"step_index": 3, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": "[Message] sender=parent content=調べて"}"#;
     const PLAN_TOOLS: &str = r#"{"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 13395, "cache_read_tokens": 0, "output_tokens": 457, "thinking": "まず読む", "tool_calls": [{"name": "read_file", "args": {"Path": "\"/a/SKILL.md\""}}, {"name": "run_command", "args": {"CommandLine": "\"ls\"", "WaitMsBeforeAsync": "10000"}}]}"#;
-    const RESULT: &str = r#"{"step_index": 5, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Created At: 2026-11-28T11:53:25+09:00\nCompleted At: 2026-11-28T11:53:28+09:00\nShowing lines 1-13 of 13"}"#;
+    const RESULT: &str = r#"{"step_index": 5, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Created At: 2026-11-28T11:53:25+09:00\nCompleted At: 2026-11-28T11:53:28+09:00\nCreated At: 2026-11-28T11:53:25+09:00\nCompleted At: 2026-11-28T11:53:28+09:00\nShowing lines 1-13 of 13"}"#;
     const WAITING: &str = r#"{"step_index": 49, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 3485, "cache_read_tokens": 246310, "output_tokens": 54, "content": "バックグラウンドの完了を待機しています。"}"#;
     const SEND: &str = r###"{"step_index": 51, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 2181, "cache_read_tokens": 248363, "output_tokens": 11561, "tool_calls": [{"name": "send_message", "args": {"Message": "\"## Report\\n本文\"", "Recipient": "\"104941a7\""}}]}"###;
-    const SENT: &str = r#"{"step_index": 52, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Created At: 2026-11-28T11:58:29+09:00\nCompleted At: 2026-11-28T11:58:30+09:00\nMessage sent to \"104941a7\"."}"#;
+    const SENT: &str = r#"{"step_index": 52, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Created At: 2026-11-28T11:58:29+09:00\nCompleted At: 2026-11-28T11:58:30+09:00\nCreated At: 2026-11-28T11:58:29+09:00\nCompleted At: 2026-11-28T11:58:30+09:00\nMessage sent to \"104941a7\"."}"#;
 
     #[test]
     fn detects_invoke_subagent_by_name_or_title() {

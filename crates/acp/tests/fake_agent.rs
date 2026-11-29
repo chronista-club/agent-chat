@@ -3133,9 +3133,10 @@ async fn parent_activity_closes_child_that_ended_without_send_message() {
     );
 }
 
-/// 過去の会話の再生（load）の子はもう終わっている: running で出さず、transcript も追わない。
+/// 過去の会話の再生（load）の子は transcript を追わない。控えには tool 行だけが残る
+/// （History は Subagent の event を控えない — 揮発の表示）。
 #[tokio::test]
-async fn replayed_invoke_subagent_is_not_running_or_followed() {
+async fn replayed_invoke_subagent_is_not_followed() {
     let transcript = subagent_transcript("replay");
     append_line(&transcript, &child_plan_with_tool());
     let mut f = start(
@@ -3146,11 +3147,20 @@ async fn replayed_invoke_subagent_is_not_running_or_followed() {
         resume("old-1"),
     );
     let history = f.host.history().await.unwrap();
+    // 再生は起きている（tool 行が控えに入った）
     assert!(
-        !history
+        history
             .events
             .iter()
-            .any(|e| is_subagent_status(e, "running")),
+            .any(|e| matches!(e, E::ToolCall { id, .. } if id == "s4")),
+        "{:?}",
+        history.events
+    );
+    assert!(
+        history
+            .events
+            .iter()
+            .any(|e| matches!(e, E::ToolCallUpdate { tool_use_id, .. } if tool_use_id == "s4")),
         "{:?}",
         history.events
     );

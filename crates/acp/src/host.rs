@@ -1482,15 +1482,10 @@ impl Connection {
         let events = self.translator.ingest(update);
         let launches = self.translator.take_launches();
         if replay {
-            // 過去の会話の子はもう終わっている。running のまま渡すと Dock に残り続ける。
-            // transcript も追わない（launches は捨てる）。
+            // 過去の会話の子の transcript は追わない（launches は捨てる）。子の event は控えに
+            // 入れても History が落とすので（Subagent は揮発の表示）、再生では tool 行だけが残る。
             let mut shared = ctx.shared();
-            for mut event in events {
-                if let ConversationEvent::SubagentTask { status, .. } = &mut event
-                    && status == "running"
-                {
-                    *status = "completed".to_string();
-                }
+            for event in events {
                 shared.history.push(event);
             }
             return;
@@ -1636,7 +1631,11 @@ impl Connection {
     }
 }
 
-/// 控えへの追加と送信を同じ lock の中で行う（`attach` が抜けも重なりも無く取れる）。
+/// 控えへの追加と送信を同じ lock の中で行う（他の event と同じ通り道）。
+///
+/// ⚠️ 今の [`History`] は `SubagentTask` / `SubagentMessage` を控えない（揮発の表示として落とす）。
+/// なので子の追従の途中で `attach` した受け手には、それまでの子の発話も Dock の情報も届かず、
+/// 次の step から見える。claude の子も控えに残らないのと同じ扱い。
 fn emit_recorded(ctx: &Ctx, event: ConversationEvent) {
     let mut shared = ctx.shared();
     shared.history.push(event.clone());

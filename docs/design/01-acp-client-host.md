@@ -543,7 +543,7 @@ SDK は 5.6.1（default features 無効）に更新するが、接続は引き�
 ## agy の子（`invoke_subagent`）を Subagent 表示に写す
 
 claude は子の発話も進捗も親の stream に混ぜて流すが、agy は流さない。親に出るのは `invoke_subagent` の
-呼び出しと、すぐ返る「起動した」結果（`Created the following subagent: {conversationId, logAbsoluteUri, …}`）
+呼び出しと、子の完了を待たずに返る「起動した」結果（`Created the following subagent: {conversationId, logAbsoluteUri, …}`）
 だけ。子の中身は `logAbsoluteUri` の `transcript.jsonl` に 1 行 1 step で追記される。実装は `crates/acp/src/subagent.rs`。
 
 実測で決めたこと（ACP の update の形は agy 1.5.19 での lead の実測。transcript の中身は 2026-11-28 の実物 = 親 `104941a7…` の step 2001〜2006 と子 `039c446e…`。transcript には agy の version が残らない）:
@@ -561,9 +561,11 @@ claude は子の発話も進捗も親の stream に混ぜて流すが、agy は�
 - transcript が 60 秒現れなければ failed で閉じる（Dock に幽霊を残さない）
 - `args` の値は JSON の文字列で二重に包まれている（`"\"purple-haze\""`）。剥がして読む。長い値は切り詰められ、閉じの `"` が無いまま改行 + `<truncated N bytes>` が付く（子 step 51）。読める所まで剥がして省略を添える
 - 進捗の `total_tokens` は直近の step の `input + cache_read + output`（その時点の context の大きさ）。累計ではない
-- load の再生の子は running で出さず（completed に書き換える）、transcript も追わない
-- transcript は host の命令のループが 150 ms ごとに読む（別 task にしない: 控えへの追加と送信の順を
-  他の event と同じ lock で守れ、閉じる時に同期で読み切れる）
+- load の再生の子は transcript を追わない。子の event は `History` が控えない（Subagent は揮発の表示）ので、
+  再生や途中の `attach` では子の入れ子と Dock は出ず、tool 行だけが残る（claude の子と同じ）。途中で `attach` した
+  受け手には、次の step から見える
+- transcript は host の命令のループが 150 ms ごとに読む（別 task にしない: 送信の順を親の event と
+  同じ task の中で決められ、中断・接続の終了の時に同期で読み切ってから閉じられる）
 
 まだ分からないこと: 子が親に「指示を仰ぐ」`send_message` を送った後に続きを走らせる場合、1 で閉じた後の
 step は表示されない（実測で見ていない）。
