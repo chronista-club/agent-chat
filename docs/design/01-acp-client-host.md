@@ -326,6 +326,7 @@ pub struct HistorySnapshot {
 | `agent_thought_chunk` | `ThoughtChunk` |
 | `tool_call` | `ToolCall`。status が completed / failed なら `ToolCallUpdate` も続ける（load の流れはこの形で来る） |
 | `tool_call_update` | `ToolCallUpdate`（content の text と diff）。開始を見ていなければ `ToolCall` を補う |
+| `tool_call` / `tool_call_update` の `invoke_subagent`（agy） | `ToolCall` の直後に `SubagentTask`（running・background）と `SubagentMessage`（Prompt）。completed の結果から子の transcript を読み、host が追う（下の「agy の子」） |
 | `plan` | `Plan` |
 | `available_commands_update` | `SessionInit` を出し直す。turn 中は終わりまで保留（VP design 88 §6.3） |
 | `usage_update` | 状態に持ち、`TurnCompleted` に載せる |
@@ -538,3 +539,29 @@ SDK は 5.6.1（default features 無効）に更新するが、接続は引き�
 
 検証入口: `crates/acp/tests/fake_agent.rs`、`elicitation.rs`、`stabilized.rs`。
 実 CLI の新バージョンで質問カードを操作する確認は、アプリ統合後に別途行う。
+
+## agy の子（`invoke_subagent`）を Subagent 表示に写す
+
+claude は子の発話も進捗も親の stream に混ぜて流すが、agy は流さない。親に出るのは `invoke_subagent` の
+呼び出しと、すぐ返る「起動した」結果（`Created the following subagent: {conversationId, logAbsoluteUri, …}`）
+だけ。子の中身は `logAbsoluteUri` の `transcript.jsonl` に 1 行 1 step で追記される。実装は `crates/acp/src/subagent.rs`。
+
+実測（agy 1.5.19、2026-11-28〜29、親 `104941a7…` step 2001〜2006 / 子 `039c446e…`）で決めたこと:
+
+- **親の turn は子を待たない**。親は起動の直後に turn を閉じ、子の報告は数分後に親の次の turn で届く。
+  だから host は子の追従を**親の turn を跨いで**続け、turn の終わりでは閉じない
+- 子の完了は 3 通りで閉じる:
+  1. 子が `send_message` を呼び、その結果（`Message sent to …`）が来た — summary は送った本文
+  2. 親に次の動き（翻訳して event が出る update）があり、子が `tool_calls` の無い `PLANNER_RESPONSE` のまま
+     `subagent::DEFAULT_QUIET`（1.5 秒）以上止まっている — summary はその応答。`tool_calls` の無い応答だけでは
+     閉じない: background の command を待つ途中にも出る（子 step 49）
+  3. 親の中断・接続の終了（停止・立て直し・engine の終了）— 読み残しを読んでから completed
+- transcript が 60 秒現れなければ failed で閉じる（Dock に幽霊を残さない）
+- `args` の値は JSON の文字列で二重に包まれている（`"\"purple-haze\""`）。剥がして読む
+- 進捗の `total_tokens` は直近の step の `input + cache_read + output`（その時点の context の大きさ）。累計ではない
+- load の再生の子は running で出さず（completed に書き換える）、transcript も追わない
+- transcript は host の命令のループが 150 ms ごとに読む（別 task にしない: 控えへの追加と送信の順を
+  他の event と同じ lock で守れ、閉じる時に同期で読み切れる）
+
+まだ分からないこと: 子が親に「指示を仰ぐ」`send_message` を送った後に続きを走らせる場合、1 で閉じた後の
+step は表示されない（実測で見ていない）。

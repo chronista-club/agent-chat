@@ -17,11 +17,14 @@
 //! | `tool_call` | `ToolCall`（ACP 標準形 {toolCallId, title, kind, rawInput}）。status が completed / failed なら `ToolCallUpdate` も続ける（`session/load` の流れはこの形、agy 1.5.11 実測） |
 //! | `tool_call_update` | `ToolCallUpdate`（status=failed → is_error。started 未観測なら ToolCall 補完。`content` は text / diff 両対応） |
 //! | `plan` | `Plan`（{entries: [{content, status}]}） |
+//! | `tool_call` / `tool_call_update` の `invoke_subagent`（agy） | `ToolCall` の直後に `SubagentTask`（running・background）+ `SubagentMessage`（Prompt）。completed の結果から読んだ子の transcript は [`AcpTranslator::take_launches`]（追うのは host、[`crate::subagent`]） |
 //! | その他（usage_update / session_info_update / available_commands_update / x.ai 拡張等） | 無視（メタ情報は host 側で処理、知らない通知は読み飛ばす） |
 
 use std::collections::HashSet;
 
 use agent_chat_protocol::{ConversationEvent, PlanEntry};
+
+use crate::subagent::{self, SubagentLaunch};
 
 /// content block（{type:"text", text}）から text を取り出す（それ以外の type は無視）。
 fn content_text(content: &serde_json::Value) -> Option<String> {
@@ -136,6 +139,11 @@ pub struct AcpTranslator {
     started_tools: HashSet<String>,
     /// 直前の `user_message_chunk` の `messageId`。会話の中身の update が挟まったら消す。
     last_user_message_id: Option<String>,
+    /// `invoke_subagent`（agy の子の起動）と分かった toolCallId。終わりの update が name / title を
+    /// 運ばなくても、結果から子の transcript を読めるように控える。
+    subagent_tools: HashSet<String>,
+    /// 結果から読めた子の起動（[`Self::take_launches`] で host が受け取る）。
+    launches: Vec<SubagentLaunch>,
 }
 
 /// `user_message_chunk` 1 件。
@@ -152,6 +160,38 @@ pub struct UserChunk {
 impl AcpTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// これまでの [`Self::ingest`] で結果まで来た `invoke_subagent` の起動を取り出す（取り出した分は消える）。
+    /// 子の transcript を追うかは呼び手が決める（過去の会話の再生なら追わない）。
+    pub fn take_launches(&mut self) -> Vec<SubagentLaunch> {
+        std::mem::take(&mut self.launches)
+    }
+
+    /// `invoke_subagent` の開始なら、子の開始の event を足して id を控える。
+    fn note_subagent_start(
+        &mut self,
+        id: &str,
+        update: &serde_json::Value,
+        status: &str,
+        out: &mut Vec<ConversationEvent>,
+    ) {
+        if subagent::is_invoke_subagent(update) {
+            out.extend(subagent::launch_events(id, update, status));
+            self.subagent_tools.insert(id.to_string());
+        }
+    }
+
+    /// 終わった tool が `invoke_subagent` なら、結果の本文から子の起動を読んで控える。
+    fn note_subagent_result(&mut self, id: &str, status: &str, result: &ConversationEvent) {
+        if !self.subagent_tools.remove(id) || status != "completed" {
+            return;
+        }
+        if let ConversationEvent::ToolCallUpdate { content, .. } = result
+            && let Some(launch) = subagent::parse_launch(id, content)
+        {
+            self.launches.push(launch);
+        }
     }
 
     /// `user_message_chunk`（text）なら、その本文と「直前の chunk の続きか」を返す。
@@ -260,9 +300,12 @@ impl AcpTranslator {
                         .to_string(),
                     input: update.get("rawInput").cloned().unwrap_or_default(),
                 }];
+                self.note_subagent_start(&id, update, status, &mut out);
                 if is_terminal(status) {
                     // 結果まで入った 1 件（load の流れ）。終わりの update は来ない
-                    out.push(tool_result(update, &id, status));
+                    let result = tool_result(update, &id, status);
+                    self.note_subagent_result(&id, status, &result);
+                    out.push(result);
                 } else {
                     self.started_tools.insert(id);
                 }
@@ -288,11 +331,14 @@ impl AcpTranslator {
                             .to_string(),
                         input: update.get("rawInput").cloned().unwrap_or_default(),
                     });
+                    self.note_subagent_start(id, update, status, &mut out);
                     self.started_tools.insert(id.to_string());
                 }
                 if is_terminal(status) {
                     self.started_tools.remove(id);
-                    out.push(tool_result(update, id, status));
+                    let result = tool_result(update, id, status);
+                    self.note_subagent_result(id, status, &result);
+                    out.push(result);
                 }
                 out
             }
@@ -666,5 +712,60 @@ mod tests {
         let image = serde_json::json!({"sessionUpdate": "user_message_chunk", "messageId": "m4",
             "content": {"type": "image", "mimeType": "image/png", "data": "AAAA"}});
         assert!(tr.ingest_user_chunk(&image).is_none());
+    }
+
+    /// agy の `invoke_subagent`（実測 1.5.19 の形）: ToolCall の直後に子の開始、完了の結果から
+    /// 子の transcript を取り出す。終わりの update が name / title を運ばなくても読む。
+    #[test]
+    fn invoke_subagent_emits_launch_and_collects_transcript() {
+        let mut tr = AcpTranslator::new();
+        let call = serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "s1", "name": "invoke_subagent",
+            "title": "Run invoke_subagent", "status": "in_progress",
+            "rawInput": {"Prompt": "調べて", "Role": "Researcher", "TypeName": "purple-haze"}
+        });
+        let ev = tr.ingest(&call);
+        assert!(
+            matches!(&ev[0], ConversationEvent::ToolCall { name, .. } if name == "Run invoke_subagent")
+        );
+        assert!(
+            matches!(&ev[1], ConversationEvent::SubagentTask { status, backgrounded: Some(true), description: Some(d), .. }
+            if status == "running" && d == "Researcher")
+        );
+        assert!(matches!(
+            &ev[2],
+            ConversationEvent::SubagentMessage {
+                role: agent_chat_protocol::SubagentRole::Prompt,
+                ..
+            }
+        ));
+        assert_eq!(ev.len(), 3);
+        assert!(tr.take_launches().is_empty());
+
+        let text = "Created the following subagent:\n{\n  \"conversationId\": \"d69a\",\n  \"logAbsoluteUri\": \"file:///tmp/d69a/transcript.jsonl\"\n}\nThe subagent will send you a message.";
+        let done = serde_json::json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "s1", "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": text}}]
+        });
+        let ev = tr.ingest(&done);
+        assert!(
+            matches!(&ev[..], [ConversationEvent::ToolCallUpdate { .. }]),
+            "{ev:?}"
+        );
+        let launches = tr.take_launches();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].parent_tool_use_id, "s1");
+        assert_eq!(launches[0].conversation_id, "d69a");
+        assert_eq!(
+            launches[0].transcript,
+            std::path::PathBuf::from("/tmp/d69a/transcript.jsonl")
+        );
+        assert!(tr.take_launches().is_empty(), "取り出した分は消える");
+
+        // 普通の tool の結果に同じ文があっても読まない
+        tr.ingest(&serde_json::json!({"sessionUpdate": "tool_call", "toolCallId": "o1", "title": "cat", "status": "in_progress"}));
+        tr.ingest(&serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "o1", "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": text}}]}));
+        assert!(tr.take_launches().is_empty());
     }
 }
