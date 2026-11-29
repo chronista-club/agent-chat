@@ -562,9 +562,11 @@ claude は子の発話も進捗も親の stream に混ぜて流すが、agy は�
 - `args` の値は JSON の文字列で二重に包まれている（`"\"purple-haze\""`）。剥がして読む。長い値は切り詰められ、閉じの `"` が無いまま改行 + `<truncated N bytes>` が付く（子 step 51）。読める所まで剥がして省略を添える
 - 進捗の `total_tokens` は直近の step の `input + cache_read + output`（その時点の context の大きさ）。累計ではない
 - load の再生の子は transcript を追わない。子の event は `History` が控えない（Subagent は揮発の表示）ので、
-  再生や途中の `attach` では子の入れ子と Dock は出ず、tool 行だけが残る（claude の子と同じ）。途中で `attach` した
-  受け手には、次の step から見える（進捗の `SubagentTask` も名前・種別・background を毎回運ぶので、起動の task を
-  見ていない受け手の Dock にも出る）
+  再生では子の入れ子と Dock は出ず、tool 行だけが残る（claude の子と同じ）。子の追従の途中で `attach` した受け手も、
+  attach の時点では tool 行だけ。入れ子は子の次の step から、Dock は次の進捗（tool の回数・token・最後の tool が
+  変わる応答の step）から出る（進捗の `SubagentTask` は名前・種別・background を毎回運ぶので、起動の task を
+  見ていない受け手の Dock にも出る）。background の command を待っている間に attach し、次の応答が
+  `send_message` だった子は、running として Dock に出ないまま閉じる
 - transcript は host の命令のループが 150 ms ごとに読む（別 task にしない: 送信の順を親の event と
   同じ task の中で決められ、中断・接続の終了の時に同期で読み切ってから閉じられる）
 
