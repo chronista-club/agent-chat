@@ -552,12 +552,14 @@ claude は子の発話も進捗も親の stream に混ぜて流すが、agy は�
   だから host は子の追従を**親の turn を跨いで**続け、turn の終わりでは閉じない
 - 子の完了は 3 通りで閉じる:
   1. 子が `send_message` を呼び、その結果（`Message sent to …`）が来た — summary は送った本文
-  2. 親に次の動き（翻訳して event が出る update）があり、子が `tool_calls` の無い `PLANNER_RESPONSE` のまま
-     `subagent::DEFAULT_QUIET`（1.5 秒）以上止まっている — summary はその応答。`tool_calls` の無い応答だけでは
+  2. 親に次の動き（翻訳して event が出る update、または親の turn の終わり）があり、子が `tool_calls` の無い
+     `PLANNER_RESPONSE` のまま `subagent::DEFAULT_QUIET`（1.5 秒）以上止まっている — summary はその応答。
+     親が動いた時点で quiet に届いていなければ印を付け、quiet を過ぎた後の poll で閉じる（子が新しい行を
+     書いたら印は消す）。`tool_calls` の無い応答だけでは
      閉じない: background の command を待つ途中にも出る（子 step 49）
   3. 親の中断・接続の終了（停止・立て直し・engine の終了）— 読み残しを読んでから completed
 - transcript が 60 秒現れなければ failed で閉じる（Dock に幽霊を残さない）
-- `args` の値は JSON の文字列で二重に包まれている（`"\"purple-haze\""`）。剥がして読む
+- `args` の値は JSON の文字列で二重に包まれている（`"\"purple-haze\""`）。剥がして読む。長い値は切り詰められ、閉じの `"` が無いまま改行 + `<truncated N bytes>` が付く（子 step 51）。読める所まで剥がして省略を添える
 - 進捗の `total_tokens` は直近の step の `input + cache_read + output`（その時点の context の大きさ）。累計ではない
 - load の再生の子は running で出さず（completed に書き換える）、transcript も追わない
 - transcript は host の命令のループが 150 ms ごとに読む（別 task にしない: 控えへの追加と送信の順を

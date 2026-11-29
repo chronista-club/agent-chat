@@ -43,14 +43,43 @@ pub fn is_invoke_subagent(update: &serde_json::Value) -> bool {
 }
 
 /// transcript の `args` の値は JSON の文字列で包まれていることがある（`"\"x\""`）。包みを剥がす。
+///
+/// 長い値は agy が切り詰めて書く（実測: 子 `039c446e` の step 51）: 閉じの `"` が無いまま
+/// 改行 + `<truncated N bytes>` が付く。その時は読める所まで剥がし、省略を添える。
 pub fn unwrap_json_string(s: &str) -> String {
     let trimmed = s.trim();
-    if trimmed.starts_with('"')
-        && let Ok(inner) = serde_json::from_str::<String>(trimmed)
-    {
+    if !trimmed.starts_with('"') {
+        return s.to_string();
+    }
+    if let Ok(inner) = serde_json::from_str::<String>(trimmed) {
         return inner;
     }
+    if let Some((head, omitted)) = split_truncation(trimmed)
+        && let Some(inner) = decode_unterminated(head)
+    {
+        return format!("{inner}…（{omitted} 省略）");
+    }
     s.to_string()
+}
+
+/// `…\n<truncated N bytes>` を本体と「N bytes」に分ける。
+fn split_truncation(s: &str) -> Option<(&str, &str)> {
+    let at = s.rfind("\n<truncated ")?;
+    let marker = s[at + 1..].strip_prefix("<truncated ")?.strip_suffix('>')?;
+    Some((&s[..at], marker))
+}
+
+/// 閉じの無い JSON の文字列（`"abc\n de`）を decode する。切れ目が escape の途中なら、
+/// 読める所まで末尾を削る（`\` や `\u30` は最大 5 文字）。
+fn decode_unterminated(head: &str) -> Option<String> {
+    let mut end = head.len();
+    for _ in 0..6 {
+        if let Ok(inner) = serde_json::from_str::<String>(&format!("{}\"", &head[..end])) {
+            return Some(inner);
+        }
+        end = head[..end].char_indices().last()?.0;
+    }
+    None
 }
 
 /// 値を文字列として読む（包みを剥がす）。文字列でなければ JSON にする。空なら None。
@@ -217,6 +246,9 @@ pub struct TranscriptTail {
     last_line_at: Instant,
     /// 最後に読んだ step が「tool_calls の無い PLANNER_RESPONSE」か。
     idle_final: bool,
+    /// その応答の後に親が動いた（[`Self::on_parent_activity`]）。quiet を過ぎた poll で閉じる。
+    /// 子が新しい行を書いたら消す。
+    parent_moved: bool,
     /// 直前の step が `send_message` を呼んだ（次の結果で完了）。
     awaiting_send_result: bool,
     tool_uses: u64,
@@ -245,6 +277,7 @@ impl TranscriptTail {
             started: now,
             last_line_at: now,
             idle_final: false,
+            parent_moved: false,
             awaiting_send_result: false,
             tool_uses: 0,
             total_tokens: None,
@@ -294,6 +327,7 @@ impl TranscriptTail {
         };
         if !lines.is_empty() {
             self.last_line_at = Instant::now();
+            self.parent_moved = false;
         }
         for line in lines {
             if self.done {
@@ -303,6 +337,9 @@ impl TranscriptTail {
                 continue;
             };
             self.on_step(&step, &mut out);
+        }
+        if !self.done && self.parent_moved && self.idle_final && self.quiet_passed() {
+            out.push(self.complete());
         }
         if !self.done {
             let report = (
@@ -320,12 +357,24 @@ impl TranscriptTail {
 
     /// 親に次の動きがあった。読み切った上で、子が「tool_calls の無い応答」のまま
     /// [`Self::quiet`] 以上止まっていれば、子の turn は終わったとみなして閉じる。
+    ///
+    /// まだ quiet に届いていなければ「親が動いた」を覚えておき、quiet を過ぎた後の [`Self::poll`]
+    /// で閉じる（親の応答が quiet 以内に出し終わると、次の判定の機会が来ないため）。
     pub fn on_parent_activity(&mut self) -> Vec<ConversationEvent> {
         let mut out = self.poll();
-        if !self.done && self.idle_final && self.last_line_at.elapsed() >= self.quiet {
+        if self.done || !self.idle_final {
+            return out;
+        }
+        if self.quiet_passed() {
             out.push(self.complete());
+        } else {
+            self.parent_moved = true;
         }
         out
+    }
+
+    fn quiet_passed(&self) -> bool {
+        self.last_line_at.elapsed() >= self.quiet
     }
 
     /// 追従をやめる（親の中断・接続の終了）。読み切ってから、まだ閉じていなければ completed で閉じる。
@@ -480,10 +529,9 @@ fn unwrap_args(args: &serde_json::Value) -> serde_json::Value {
                     let v = match v {
                         serde_json::Value::String(s) => {
                             let trimmed = s.trim();
-                            if trimmed.starts_with('"')
-                                || trimmed.starts_with('{')
-                                || trimmed.starts_with('[')
-                            {
+                            if trimmed.starts_with('"') {
+                                serde_json::Value::String(unwrap_json_string(s))
+                            } else if trimmed.starts_with('{') || trimmed.starts_with('[') {
                                 serde_json::from_str(trimmed).unwrap_or_else(|_| v.clone())
                             } else {
                                 v.clone()
@@ -540,7 +588,7 @@ mod tests {
         }
     }
 
-    // 実測（子 039c446e）の行の形
+    // 実測の行の形（子 039c446e。thinking は子 039c446e には無く、005db474 などの PLANNER_RESPONSE にある）
     const SYSTEM: &str = r#"{"step_index": 3, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": "[Message] sender=parent content=調べて"}"#;
     const PLAN_TOOLS: &str = r#"{"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 13395, "cache_read_tokens": 0, "output_tokens": 457, "thinking": "まず読む", "tool_calls": [{"name": "read_file", "args": {"Path": "\"/a/SKILL.md\""}}, {"name": "run_command", "args": {"CommandLine": "\"ls\"", "WaitMsBeforeAsync": "10000"}}]}"#;
     const RESULT: &str = r#"{"step_index": 5, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Created At: 2026-11-28T11:53:25+09:00\nCompleted At: 2026-11-28T11:53:28+09:00\nShowing lines 1-13 of 13"}"#;
@@ -768,5 +816,82 @@ mod tests {
             "{ev:?}"
         );
         assert!(tail.is_done());
+    }
+
+    /// agy は長い値を transcript で切り詰める（実測: 子 039c446e の step 51、`truncated_fields`）。
+    /// 包みの閉じ `"` が無いまま `\n<truncated N bytes>` が付くので、そのままでは JSON の文字列として
+    /// 読めない。読める所まで剥がし、省略を添える（summary に生の `"` や `\n` を出さない）。
+    #[test]
+    fn truncated_wrapped_values_are_unwrapped() {
+        assert_eq!(
+            unwrap_json_string("\"## Report\\n\\n本文の途中\n<truncated 40239 bytes>"),
+            "## Report\n\n本文の途中…（40239 bytes 省略）"
+        );
+        // 切れ目が escape の途中（`\` だけ残る / `\u30` で切れる）
+        assert_eq!(
+            unwrap_json_string("\"a\\nb\\\n<truncated 5 bytes>"),
+            "a\nb…（5 bytes 省略）"
+        );
+        assert_eq!(
+            unwrap_json_string("\"x\\u30\n<truncated 9 bytes>"),
+            "x…（9 bytes 省略）"
+        );
+        // 包まれていない値・包みの無い切り詰めはそのまま
+        assert_eq!(unwrap_json_string("10000"), "10000");
+
+        let path = temp_transcript("truncated");
+        let mut tail = tail_for(&path);
+        let send = serde_json::json!({"step_index": 51, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "truncated_fields": ["tool_calls"],
+            "tool_calls": [{"name": "send_message", "args": {
+                "Message": "\"## Purple Haze Research Report\\n\\n### Target\n<truncated 40239 bytes>",
+                "Recipient": "\"104941a7\""}}]});
+        append(&path, &format!("{send}\n{SENT}\n"));
+        let ev = tail.poll();
+        assert!(
+            matches!(ev.last(), Some(ConversationEvent::SubagentTask { status, summary: Some(s), .. })
+            if status == "completed" && s == "## Purple Haze Research Report\n\n### Target…（40239 bytes 省略）"),
+            "{ev:?}"
+        );
+        assert!(ev.iter().any(|e| matches!(e, ConversationEvent::SubagentMessage { role: SubagentRole::ToolUse, text, .. }
+            if text.starts_with("send_message\n{\"Message\":\"## Purple Haze"))), "{ev:?}");
+    }
+
+    /// 親が動いた時点ではまだ quiet に届かなくても、その後の poll で quiet を過ぎたら閉じる
+    /// （親の応答が子の最後の行から quiet 以内に出し終わると、判定の機会が二度と来ない）。
+    /// 親が動いた後に子が新しい行を書いたら、印は消える（子はまだ生きている）。
+    #[test]
+    fn parent_activity_is_latched_until_quiet_passes() {
+        let path = temp_transcript("latch");
+        let mut tail = tail_for(&path);
+        tail.quiet = Duration::from_millis(150);
+        append(&path, &format!("{WAITING}\n"));
+        let ev = tail.on_parent_activity();
+        assert!(
+            ev.iter().all(|e| task_status(e) != Some("completed")),
+            "{ev:?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        let ev = tail.poll();
+        assert!(
+            matches!(ev.last(), Some(e) if task_status(e) == Some("completed")),
+            "{ev:?}"
+        );
+
+        // 印の後に子が動いたら、次の親の動きまで閉じない
+        let path = temp_transcript("latch-reset");
+        let mut tail = tail_for(&path);
+        tail.quiet = Duration::from_millis(150);
+        append(&path, &format!("{WAITING}\n"));
+        tail.on_parent_activity();
+        append(&path, &format!("{PLAN_TOOLS}\n{RESULT}\n{WAITING}\n"));
+        tail.poll();
+        std::thread::sleep(Duration::from_millis(200));
+        let ev = tail.poll();
+        assert!(
+            ev.iter().all(|e| task_status(e) != Some("completed")),
+            "{ev:?}"
+        );
+        assert!(!tail.is_done());
     }
 }

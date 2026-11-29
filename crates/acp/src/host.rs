@@ -1497,13 +1497,8 @@ impl Connection {
         }
         // 親に動きがあった: 子が tool_calls の無い応答のまま止まっていれば、その子は終わった
         // （agy は子の最後の応答を親に配送し、親が次を始める）。親の event より先に出す。
-        if !events.is_empty() && !self.subagents.is_empty() {
-            for tail in &mut self.subagents {
-                for event in tail.on_parent_activity() {
-                    emit_recorded(ctx, event);
-                }
-            }
-            self.subagents.retain(|tail| !tail.is_done());
+        if !events.is_empty() {
+            self.note_parent_activity(ctx);
         }
         for launch in launches {
             tracing::debug!(
@@ -1529,6 +1524,16 @@ impl Connection {
     fn poll_subagents(&mut self, ctx: &Arc<Ctx>) {
         for tail in &mut self.subagents {
             for event in tail.poll() {
+                emit_recorded(ctx, event);
+            }
+        }
+        self.subagents.retain(|tail| !tail.is_done());
+    }
+
+    /// 親に動きがあった。止まっている子を閉じる（[`TranscriptTail::on_parent_activity`]）。
+    fn note_parent_activity(&mut self, ctx: &Arc<Ctx>) {
+        for tail in &mut self.subagents {
+            for event in tail.on_parent_activity() {
                 emit_recorded(ctx, event);
             }
         }
@@ -1592,6 +1597,9 @@ impl Connection {
             return;
         }
         self.cancel_elicitations(Some(ctx));
+        // 親の turn の終わりも「親の動き」。子は閉じないが、tool_calls の無い応答で止まっている子は
+        // 印を付け、quiet を過ぎた poll で閉じる（turn を跨いだ追従は続ける）。
+        self.note_parent_activity(ctx);
         if let Err(e) = result {
             ctx.emit(ConversationEvent::Error {
                 message: e.to_string(),
