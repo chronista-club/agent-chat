@@ -2,15 +2,20 @@
 //! [`ConversationEvent::SubagentMessage`] に写す。
 //!
 //! claude は子の発話も進捗も 1 本の stream に混ぜて流すが、agy（ACP）は流さない。親の stream に
-//! 出るのは `invoke_subagent` の呼び出しと、子の完了を待たずに返る「起動した」という結果だけ（実測では 17 秒かかったこともある）。子の中身は、
-//! 結果に書かれた `logAbsoluteUri`（子の `transcript.jsonl`）に 1 行 1 step で追記される。
-//! 本 module はその両方を読む:
+//! 出るのは `invoke_subagent` の呼び出しと、子の完了を待たずに返る「起動した」という結果だけ（実測では 17 秒かかったこともある）。
+//! 子の中身は、子の `transcript.jsonl` に 1 行 1 step で追記される。その場所（`logAbsoluteUri`）と
+//! 子の会話 id は `Created the following subagent: {…}` の文に書かれるが、この文が ACP の結果の本文に
+//! 載るとは限らない — agy 1.5.20 の実機（2026-11-29 に wire を採取）は `tool_call_update` に `content` を
+//! 載せず、文は親自身の `transcript.jsonl` の結果の行にだけある。本 module はそれらを読む:
 //!
 //! - [`is_invoke_subagent`] / [`launch_events`]: 親の `tool_call` から、子の開始の event を作る
-//! - [`parse_launch`]: 結果の本文から子の会話 id と transcript の path を取り出す
-//! - [`TranscriptTail`]: transcript を末尾まで読み進め、新しい step を event にする
+//! - [`parse_launch`]: 結果の本文（または親の transcript の結果の行）から子の会話 id と transcript の path を取り出す
+//! - [`TranscriptTail`]: 子の transcript を末尾まで読み進め、新しい step を event にする
+//! - [`ParentTranscript`] / [`PendingLaunch`]: 結果の本文に子が無い時、親自身の transcript から子を解決する。
+//!   子から親への配送（`sender=`）も同じ所から読む
+//! - [`SubagentFollower`]: 上をまとめて持つ（host の 1 接続に 1 個）。どの子も必ず閉じる
 //!
-//! ## 実測（ACP の update の形は agy 1.5.19、transcript は 2026-11-28 の実物 — 親 `104941a7` / 子 `039c446e`）
+//! ## 実測（`tool_call` の形は agy 1.5.19、transcript は 2026-11-28 の実物 — 親 `104941a7` / 子 `039c446e`。親の transcript は 2026-11-29、agy 1.5.20 の親 `118479ab`）
 //!
 //! - 親の turn は子の完了を待たない。`invoke_subagent` の直後に親は turn を閉じ、子の報告は
 //!   数分後に親の次の turn として届く。だから子の追従は親の turn を跨いで続ける
@@ -21,6 +26,7 @@
 //!   子がその応答のまま [`TranscriptTail::quiet`] 以上止まっている時にだけ完了とみなす
 //! - transcript の `args` の値は JSON の文字列として二重に包まれている（`"\"purple-haze\""`）
 
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -246,6 +252,64 @@ fn truncate_chars(s: &str, max: usize) -> String {
     format!("{head}…（{} 文字省略）", total - max)
 }
 
+/// jsonl を末尾まで読み進める（行の途中で読み終えた分は次に回す）。
+#[derive(Debug)]
+struct LineReader {
+    path: PathBuf,
+    /// 読み終えた byte 数。
+    offset: u64,
+    /// 改行がまだ来ていない行の頭。
+    partial: Vec<u8>,
+}
+
+impl LineReader {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            offset: 0,
+            partial: Vec::new(),
+        }
+    }
+
+    /// 今ある分は読まず、これから追記される分だけを読む（まだ無い file は頭から）。
+    fn at_end(path: PathBuf) -> Self {
+        let offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        Self {
+            path,
+            offset,
+            partial: Vec::new(),
+        }
+    }
+
+    fn read_new_lines(&mut self) -> std::io::Result<Vec<Vec<u8>>> {
+        let mut file = std::fs::File::open(&self.path)?;
+        let len = file.metadata()?.len();
+        if len < self.offset {
+            // 書き直された（短くなった）。頭から読み直さない — 既に出した step を重ねて出さない。
+            self.offset = len;
+            self.partial.clear();
+            return Ok(Vec::new());
+        }
+        if len == self.offset {
+            return Ok(Vec::new());
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut buf = Vec::with_capacity((len - self.offset) as usize);
+        file.take(len - self.offset).read_to_end(&mut buf)?;
+        self.offset += buf.len() as u64;
+        self.partial.extend_from_slice(&buf);
+        let mut lines = Vec::new();
+        while let Some(pos) = self.partial.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.partial.drain(..=pos).collect();
+            let line = &line[..line.len() - 1];
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                lines.push(line.to_vec());
+            }
+        }
+        Ok(lines)
+    }
+}
+
 /// 子の `transcript.jsonl` を読み進める（1 子 = 1 個）。
 ///
 /// 読むのは呼び手が決めた時（host は一定間隔で [`Self::poll`] を呼ぶ）。行の途中で読み終えた分は
@@ -253,13 +317,11 @@ fn truncate_chars(s: &str, max: usize) -> String {
 #[derive(Debug)]
 pub struct TranscriptTail {
     parent_tool_use_id: String,
-    path: PathBuf,
+    /// 子の会話 id（親の transcript の `sender=` と突き合わせる）。
+    conversation_id: String,
+    lines: LineReader,
     description: Option<String>,
     subagent_type: Option<String>,
-    /// 読み終えた byte 数。
-    offset: u64,
-    /// 改行がまだ来ていない行の頭。
-    partial: Vec<u8>,
     started: Instant,
     /// 最後に新しい行を読んだ時刻（無ければ開始の時刻）。
     last_line_at: Instant,
@@ -290,11 +352,10 @@ impl TranscriptTail {
         let now = Instant::now();
         Self {
             parent_tool_use_id: launch.parent_tool_use_id.clone(),
-            path: launch.transcript.clone(),
+            conversation_id: launch.conversation_id.clone(),
+            lines: LineReader::new(launch.transcript.clone()),
             description: launch.description.clone(),
             subagent_type: launch.subagent_type.clone(),
-            offset: 0,
-            partial: Vec::new(),
             started: now,
             last_line_at: now,
             idle_final: false,
@@ -316,8 +377,12 @@ impl TranscriptTail {
         &self.parent_tool_use_id
     }
 
+    pub fn conversation_id(&self) -> &str {
+        &self.conversation_id
+    }
+
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.lines.path
     }
 
     /// 完了を出し終えた（以降は読まない）。
@@ -331,18 +396,18 @@ impl TranscriptTail {
         if self.done {
             return out;
         }
-        let lines = match self.read_new_lines() {
+        let lines = match self.lines.read_new_lines() {
             Ok(lines) => lines,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if self.offset == 0 && self.started.elapsed() >= self.appear_timeout {
-                    tracing::warn!(path = %self.path.display(), "subagent の transcript が現れない。追従を諦める");
+                if self.lines.offset == 0 && self.started.elapsed() >= self.appear_timeout {
+                    tracing::warn!(path = %self.lines.path.display(), "subagent の transcript が現れない。追従を諦める");
                     out.push(self.task_event("failed"));
                     self.done = true;
                 }
                 return out;
             }
             Err(e) => {
-                tracing::debug!(path = %self.path.display(), error = %e, "subagent の transcript を読めない");
+                tracing::debug!(path = %self.lines.path.display(), error = %e, "subagent の transcript を読めない");
                 return out;
             }
         };
@@ -431,34 +496,6 @@ impl TranscriptTail {
         }
     }
 
-    fn read_new_lines(&mut self) -> std::io::Result<Vec<Vec<u8>>> {
-        let mut file = std::fs::File::open(&self.path)?;
-        let len = file.metadata()?.len();
-        if len < self.offset {
-            // 書き直された（短くなった）。頭から読み直さない — 既に出した step を重ねて出さない。
-            self.offset = len;
-            self.partial.clear();
-            return Ok(Vec::new());
-        }
-        if len == self.offset {
-            return Ok(Vec::new());
-        }
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut buf = Vec::with_capacity((len - self.offset) as usize);
-        file.take(len - self.offset).read_to_end(&mut buf)?;
-        self.offset += buf.len() as u64;
-        self.partial.extend_from_slice(&buf);
-        let mut lines = Vec::new();
-        while let Some(pos) = self.partial.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.partial.drain(..=pos).collect();
-            let line = &line[..line.len() - 1];
-            if !line.iter().all(u8::is_ascii_whitespace) {
-                lines.push(line.to_vec());
-            }
-        }
-        Ok(lines)
-    }
-
     fn message(&self, role: SubagentRole, text: String) -> ConversationEvent {
         ConversationEvent::SubagentMessage {
             parent_tool_use_id: self.parent_tool_use_id.clone(),
@@ -538,6 +575,431 @@ impl TranscriptTail {
             // 指示は親の rawInput から Prompt として出している。
             _ => {
                 self.idle_final = false;
+            }
+        }
+    }
+}
+
+/// 結果の本文に子の起動（`Created the following subagent`）が無かった `invoke_subagent`。
+///
+/// agy 1.5.20 の実機（2026-11-29 に wire を採取）は `tool_call_update` に `content` を載せない（結果の本文が `completed`
+/// だけになる）。子の会話 id と transcript は、親自身の `transcript.jsonl` の結果の行にだけある
+/// （[`ParentTranscript`]）。それを読めるまで、この形で待たせる（[`SubagentFollower`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLaunch {
+    /// 親の `invoke_subagent` の toolCallId。
+    pub parent_tool_use_id: String,
+    pub description: Option<String>,
+    pub subagent_type: Option<String>,
+}
+
+impl PendingLaunch {
+    fn task_event(&self, status: &str) -> ConversationEvent {
+        ConversationEvent::SubagentTask {
+            parent_tool_use_id: self.parent_tool_use_id.clone(),
+            task_id: self.parent_tool_use_id.clone(),
+            status: status.to_string(),
+            description: self.description.clone(),
+            subagent_type: self.subagent_type.clone(),
+            backgrounded: Some(true),
+            last_tool_name: None,
+            total_tokens: None,
+            tool_uses: None,
+            duration_ms: None,
+            summary: None,
+        }
+    }
+}
+
+/// agy の親の会話の transcript の置き場（`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`）。
+///
+/// 子の transcript の `logAbsoluteUri` と同じ並び（実測 2026-11-29、agy 1.5.20）。home が分からない、
+/// または id が path の区切りを含むなら None。
+pub fn agy_parent_transcript(session_id: &str) -> Option<PathBuf> {
+    if session_id.is_empty()
+        || session_id.contains(['/', '\\'])
+        || session_id == "."
+        || session_id == ".."
+    {
+        return None;
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(
+        PathBuf::from(home)
+            .join(".gemini/antigravity-cli/brain")
+            .join(session_id)
+            .join(".system_generated/logs/transcript.jsonl"),
+    )
+}
+
+/// 親の transcript から読んだこと。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParentNote {
+    /// 子の起動の結果（`Created the following subagent: {…}`）。`identity` は直前の
+    /// `PLANNER_RESPONSE` で同じ順に並んでいた `invoke_subagent` の（役名, 種別）。
+    Launched {
+        identity: Option<(Option<String>, Option<String>)>,
+        conversation_id: String,
+        transcript: PathBuf,
+    },
+    /// 子から親へのメッセージの配送（`SYSTEM_MESSAGE` の `sender=<子の会話 id>`）。
+    Delivered { sender: String },
+}
+
+/// 親の会話の `transcript.jsonl` を読み進める（1 接続 = 1 個）。
+///
+/// 実測（agy 1.5.20、親 `118479ab`）の並び: `PLANNER_RESPONSE`（`tool_calls` に `invoke_subagent`
+/// の Role / Prompt / TypeName）→ 同じ順の `GENERIC`（tool の結果。起動なら `Created the following
+/// subagent`）→ 子の完了の後に `SYSTEM_MESSAGE`（`[Message] … sender=<子の会話 id> …`）。
+/// ACP の toolCallId は載らないので、起動と `invoke_subagent` の呼び出しは並びと役名で結ぶ。
+#[derive(Debug)]
+pub struct ParentTranscript {
+    lines: LineReader,
+    /// 直前の `PLANNER_RESPONSE` の tool 呼び出しのうち、結果をまだ読んでいないもの（並び順）。
+    /// `invoke_subagent` なら（役名, 種別）、それ以外は None。
+    planned: VecDeque<Option<(Option<String>, Option<String>)>>,
+}
+
+impl ParentTranscript {
+    /// 今ある行は読まない（過去の会話の起動を、今の呼び出しと取り違えない）。
+    pub fn at_end(path: PathBuf) -> Self {
+        Self {
+            lines: LineReader::at_end(path),
+            planned: VecDeque::new(),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.lines.path
+    }
+
+    pub fn poll(&mut self) -> Vec<ParentNote> {
+        let lines = match self.lines.read_new_lines() {
+            Ok(lines) => lines,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::debug!(path = %self.lines.path.display(), error = %e, "親の transcript を読めない");
+                }
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for line in lines {
+            let Ok(step) = serde_json::from_slice::<serde_json::Value>(&line) else {
+                continue;
+            };
+            self.on_step(&step, &mut out);
+        }
+        out
+    }
+
+    fn on_step(&mut self, step: &serde_json::Value, out: &mut Vec<ParentNote>) {
+        let kind = step.get("type").and_then(|v| v.as_str());
+        let source = step.get("source").and_then(|v| v.as_str());
+        match kind {
+            Some("PLANNER_RESPONSE") => {
+                self.planned = step
+                    .get("tool_calls")
+                    .and_then(|v| v.as_array())
+                    .map(|calls| {
+                        calls
+                            .iter()
+                            .map(|call| {
+                                (call.get("name").and_then(|v| v.as_str())
+                                    == Some("invoke_subagent"))
+                                .then(|| {
+                                    let args = call.get("args").cloned().unwrap_or_default();
+                                    launch_identity(&serde_json::json!({ "args": args }))
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+            Some("GENERIC") if source == Some("MODEL") => {
+                let identity = self.planned.pop_front().flatten();
+                if let Some(content) = value_text(step.get("content"))
+                    && content.contains("Created the following subagent")
+                    && let Some(launch) = parse_launch("", &content)
+                {
+                    out.push(ParentNote::Launched {
+                        identity,
+                        conversation_id: launch.conversation_id,
+                        transcript: launch.transcript,
+                    });
+                }
+            }
+            Some("SYSTEM_MESSAGE") => {
+                let Some(content) = step.get("content").and_then(|v| v.as_str()) else {
+                    return;
+                };
+                // 配送の見出し行（`[Message] timestamp=… sender=<id> priority=… content=…`）の
+                // `content=` より前だけを見る（本文や hook の注入文に `sender=` があっても拾わない）
+                for line in content.lines() {
+                    let Some(head) = line.trim_start().strip_prefix("[Message]") else {
+                        continue;
+                    };
+                    let head = head.split(" content=").next().unwrap_or(head);
+                    let Some(sender) = head
+                        .split_whitespace()
+                        .find_map(|field| field.strip_prefix("sender="))
+                    else {
+                        continue;
+                    };
+                    if !sender.is_empty() {
+                        out.push(ParentNote::Delivered {
+                            sender: sender.to_string(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 解決待ちの起動を待つ上限の既定。超えたら追従を諦めて閉じる（Dock に幽霊を残さない）。
+pub const DEFAULT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 呼び出しと結べなかった起動の行・期限で閉じた呼び出し（墓標）を覚えておく長さ。
+///
+/// 起動の行と ACP の update はどちらが先に届くか決まっていない。行を先に読んだら呼び出しが来るまで
+/// 控え、期限で閉じた呼び出しは墓標として残して、遅れて来た自分の行を受け止める（別の呼び出しに
+/// 結ばない）。どちらもこの長さで忘れる（覚え続けない）。
+const UNMATCHED_TTL: Duration = Duration::from_secs(60);
+
+/// 役名・種別（[`launch_identity`]）。
+type Identity = (Option<String>, Option<String>);
+
+/// 解決待ちの起動（または期限で閉じた呼び出しの墓標）。
+#[derive(Debug)]
+struct Pending {
+    launch: PendingLaunch,
+    /// 解決待ちになった時刻（墓標なら閉じた時刻）。
+    since: Instant,
+    /// 期限で閉じた（failed を出した）。遅れて来た自分の起動の行を受け止めるだけ。
+    expired: bool,
+}
+
+impl Pending {
+    fn identity_is(&self, identity: &Identity) -> bool {
+        self.launch.description == identity.0 && self.launch.subagent_type == identity.1
+    }
+}
+
+/// 呼び出しより先に読んだ起動の行。
+#[derive(Debug)]
+struct Unclaimed {
+    identity: Option<Identity>,
+    conversation_id: String,
+    transcript: PathBuf,
+    read_at: Instant,
+}
+
+/// agy の子（`invoke_subagent`）の追従をまとめて持つ（1 接続 = 1 個）。
+///
+/// - 結果の本文から読めた起動（[`SubagentLaunch`]）は、すぐ子の transcript を追う
+/// - 読めなかった起動（[`PendingLaunch`]）は、親の transcript の起動の行と結んで追い始める。
+///   行と呼び出しはどちらが先に来てもよい（先に来た行は控える）。[`Self::resolve_timeout`] を
+///   過ぎても結べなければ failed で閉じる
+/// - 親の transcript に子からの配送（`sender=`）が現れたら、その子を読み切って閉じる
+///
+/// どの子も、完了・期限・[`Self::finish`] のどれかで必ず閉じる（running のまま残さない）。
+#[derive(Debug)]
+pub struct SubagentFollower {
+    tails: Vec<TranscriptTail>,
+    /// 解決待ちと墓標（呼び出しの順）。
+    pending: Vec<Pending>,
+    /// 呼び出しより先に読んだ起動の行（読んだ順）。
+    unclaimed: Vec<Unclaimed>,
+    /// 親の transcript。無い（置き場が分からない）なら解決待ちはすぐ閉じる。
+    parent: Option<ParentTranscript>,
+    /// 追い始めた・捨てた子の会話 id（親の transcript の起動の行を二重に拾わない）。
+    seen: HashSet<String>,
+    pub resolve_timeout: Duration,
+}
+
+impl SubagentFollower {
+    /// `parent_transcript` は親の会話の transcript（[`agy_parent_transcript`]）。今ある行は読まない。
+    pub fn new(parent_transcript: Option<PathBuf>) -> Self {
+        Self {
+            tails: Vec::new(),
+            pending: Vec::new(),
+            unclaimed: Vec::new(),
+            parent: parent_transcript.map(ParentTranscript::at_end),
+            seen: HashSet::new(),
+            resolve_timeout: DEFAULT_RESOLVE_TIMEOUT,
+        }
+    }
+
+    /// 追っている子も、解決待ちの起動も無い（Dock に running の子を出していない）。
+    pub fn is_idle(&self) -> bool {
+        self.tails.is_empty() && self.pending.iter().all(|p| p.expired)
+    }
+
+    /// [`Self::poll`] を呼び続ける要がある（追っている子・解決待ち・墓標・控えた行のどれかがある）。
+    pub fn needs_poll(&self) -> bool {
+        !self.tails.is_empty() || !self.pending.is_empty() || !self.unclaimed.is_empty()
+    }
+
+    /// 結果から読めた起動。子の transcript を追い始める。
+    pub fn follow(&mut self, launch: &SubagentLaunch) {
+        // 先に読んで控えた同じ子の行は、もう結ぶ先が要らない（別の解決待ちに結ばない）
+        self.unclaimed
+            .retain(|u| u.conversation_id != launch.conversation_id);
+        if self.seen.insert(launch.conversation_id.clone()) {
+            self.tails.push(TranscriptTail::new(launch));
+        }
+    }
+
+    /// 結果から読めなかった起動。先に読んだ起動の行があれば結び、無ければ親の transcript で
+    /// 解決するまで待つ。
+    pub fn pend(&mut self, launch: PendingLaunch) {
+        let identity = (launch.description.clone(), launch.subagent_type.clone());
+        let at = self
+            .unclaimed
+            .iter()
+            .position(|u| u.identity.as_ref() == Some(&identity))
+            .or_else(|| self.unclaimed.iter().position(|u| u.identity.is_none()));
+        match at {
+            Some(at) => {
+                let line = self.unclaimed.remove(at);
+                self.start(launch, line.conversation_id, line.transcript);
+            }
+            None => self.pending.push(Pending {
+                launch,
+                since: Instant::now(),
+                expired: false,
+            }),
+        }
+    }
+
+    /// 親の transcript と子の transcript を読み、新しい event を出す。期限を過ぎた解決待ちは閉じる。
+    pub fn poll(&mut self) -> Vec<ConversationEvent> {
+        let mut out = Vec::new();
+        self.read_parent(&mut out);
+        for tail in &mut self.tails {
+            out.extend(tail.poll());
+        }
+        let limit = if self.parent.is_some() {
+            self.resolve_timeout
+        } else {
+            Duration::ZERO
+        };
+        for p in &mut self.pending {
+            if !p.expired && p.since.elapsed() >= limit {
+                tracing::warn!(
+                    tool_use_id = %p.launch.parent_tool_use_id,
+                    "agy の子の transcript を親の transcript から解決できない。追従を諦める"
+                );
+                out.push(p.launch.task_event("failed"));
+                p.expired = true;
+                p.since = Instant::now();
+            }
+        }
+        // 親の transcript が無ければ遅れて来る行も無い（墓標は要らない）
+        let has_parent = self.parent.is_some();
+        self.pending
+            .retain(|p| !p.expired || (has_parent && p.since.elapsed() < UNMATCHED_TTL));
+        self.unclaimed
+            .retain(|u| u.read_at.elapsed() < UNMATCHED_TTL);
+        self.tails.retain(|tail| !tail.is_done());
+        out
+    }
+
+    /// 親に次の動きがあった（[`TranscriptTail::on_parent_activity`]）。
+    pub fn on_parent_activity(&mut self) -> Vec<ConversationEvent> {
+        let mut out = Vec::new();
+        self.read_parent(&mut out);
+        for tail in &mut self.tails {
+            out.extend(tail.on_parent_activity());
+        }
+        self.tails.retain(|tail| !tail.is_done());
+        out
+    }
+
+    /// 追従をやめる（中断・接続の終了）。読み残しを出してから、まだ閉じていない子と
+    /// 解決待ちを completed で閉じる（解決待ちの子も、追えていた子と同じく中断で区切る）。
+    pub fn finish(&mut self) -> Vec<ConversationEvent> {
+        let mut out = Vec::new();
+        self.read_parent(&mut out);
+        for mut tail in self.tails.drain(..) {
+            out.extend(tail.finish());
+        }
+        for p in self.pending.drain(..) {
+            if !p.expired {
+                out.push(p.launch.task_event("completed"));
+            }
+        }
+        self.unclaimed.clear();
+        out
+    }
+
+    /// 解決した起動の子を追い始める。
+    fn start(&mut self, launch: PendingLaunch, conversation_id: String, transcript: PathBuf) {
+        tracing::debug!(
+            conversation = %conversation_id,
+            transcript = %transcript.display(),
+            tool_use_id = %launch.parent_tool_use_id,
+            "親の transcript から agy の子を解決した"
+        );
+        self.seen.insert(conversation_id.clone());
+        self.tails.push(TranscriptTail::new(&SubagentLaunch {
+            parent_tool_use_id: launch.parent_tool_use_id,
+            conversation_id,
+            transcript,
+            description: launch.description,
+            subagent_type: launch.subagent_type,
+        }));
+    }
+
+    fn read_parent(&mut self, out: &mut Vec<ConversationEvent>) {
+        if !self.needs_poll() {
+            return;
+        }
+        let Some(parent) = &mut self.parent else {
+            return;
+        };
+        for note in parent.poll() {
+            match note {
+                ParentNote::Launched {
+                    identity,
+                    conversation_id,
+                    transcript,
+                } => {
+                    if self.seen.contains(&conversation_id) {
+                        continue;
+                    }
+                    // 呼び出しの役名・種別が読めていれば、それが一致する一番古い呼び出し（墓標を含む）に
+                    // 結ぶ。読めていなければ一番古い解決待ち。結ぶ先が無ければ、呼び出しが来るまで控える
+                    let at = match &identity {
+                        Some(identity) => self.pending.iter().position(|p| p.identity_is(identity)),
+                        None => self.pending.iter().position(|p| !p.expired),
+                    };
+                    let Some(at) = at else {
+                        self.unclaimed.push(Unclaimed {
+                            identity,
+                            conversation_id,
+                            transcript,
+                            read_at: Instant::now(),
+                        });
+                        continue;
+                    };
+                    let pending = self.pending.remove(at);
+                    if pending.expired {
+                        // 期限で閉じた呼び出しの行。もう failed を出したので追わない（別の呼び出しに結ばない）
+                        self.seen.insert(conversation_id);
+                        continue;
+                    }
+                    self.start(pending.launch, conversation_id, transcript);
+                }
+                ParentNote::Delivered { sender } => {
+                    // 子の報告が親に届いた = 子の turn は終わっている。読み切って閉じる
+                    for tail in &mut self.tails {
+                        if tail.conversation_id() == sender && !tail.is_done() {
+                            out.extend(tail.finish());
+                        }
+                    }
+                }
             }
         }
     }
@@ -920,5 +1382,332 @@ mod tests {
             "{ev:?}"
         );
         assert!(!tail.is_done());
+    }
+
+    // ---- 親の transcript からの解決（agy 1.5.20 は結果に子の transcript を載せない） ----
+
+    /// 実測（agy 1.5.20、親 118479ab の step 4 / 5 / 7）の親の行。子の transcript の path だけ差し替える。
+    fn parent_plan(role: &str, type_name: &str) -> String {
+        serde_json::json!({"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "tool_calls": [{"name": "invoke_subagent", "args": {
+                "Prompt": "\"Reply with OK.\"", "Role": format!("\"{role}\""), "TypeName": format!("\"{type_name}\"")}}]})
+        .to_string()
+    }
+
+    fn parent_launched(conversation_id: &str, child: &Path) -> String {
+        serde_json::json!({"step_index": 5, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+            "content": format!("Created At: 2026-11-29T16:49:39+09:00\nCompleted At: 2026-11-29T16:49:41+09:00\nCreated the following subagent:\n{{\n  \"conversationId\":  \"{conversation_id}\",\n  \"logAbsoluteUri\":  \"file://{}\",\n  \"workspaceUris\":  [\n    \"file:///Users/me/repo\"\n  ]\n}}\nThe subagent will send you a message when it has completed its task or requires guidance.", child.display())})
+        .to_string()
+    }
+
+    fn parent_delivered(sender: &str) -> String {
+        serde_json::json!({"step_index": 7, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-29T07:49:48Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content=OK.\n</SYSTEM_MESSAGE>")})
+        .to_string()
+    }
+
+    fn pending(id: &str, role: &str, type_name: &str) -> PendingLaunch {
+        PendingLaunch {
+            parent_tool_use_id: id.into(),
+            description: Some(role.into()),
+            subagent_type: Some(type_name.into()),
+        }
+    }
+
+    /// 親の transcript: 起動は直前の PLANNER_RESPONSE の並びと役名を連れて、配送は sender を読む。
+    /// 作った時に既にある行（過去の会話）は読まない。
+    #[test]
+    fn parent_transcript_reads_launch_and_delivery() {
+        let parent_path = temp_transcript("parent");
+        let child = parent_path.with_file_name("child.jsonl");
+        append(
+            &parent_path,
+            &format!("{}\n", parent_launched("old", &child)),
+        );
+        let mut parent = ParentTranscript::at_end(parent_path.clone());
+        assert!(parent.poll().is_empty(), "過去の行は読まない");
+
+        append(
+            &parent_path,
+            &format!(
+                "{}\n{}\n{}\n",
+                parent_plan("Payload Check", "research"),
+                parent_launched("d0f6", &child),
+                parent_delivered("d0f6")
+            ),
+        );
+        assert_eq!(
+            parent.poll(),
+            vec![
+                ParentNote::Launched {
+                    identity: Some((Some("Payload Check".into()), Some("research".into()))),
+                    conversation_id: "d0f6".into(),
+                    transcript: child.clone(),
+                },
+                ParentNote::Delivered {
+                    sender: "d0f6".into()
+                },
+            ]
+        );
+
+        // まだ無い file は頭から読む（新しい会話）
+        let fresh = temp_transcript("parent-fresh");
+        let mut parent = ParentTranscript::at_end(fresh.clone());
+        assert!(parent.poll().is_empty());
+        append(&fresh, &format!("{}\n", parent_launched("x1", &child)));
+        assert!(
+            matches!(&parent.poll()[..], [ParentNote::Launched { identity: None, conversation_id, .. }] if conversation_id == "x1")
+        );
+    }
+
+    /// 結果に子の transcript が無かった起動を、親の transcript の起動の行で解決して追う。子の
+    /// 報告が親に配送されたら（sender=）、読み切って completed で閉じる。
+    #[test]
+    fn follower_resolves_pending_launch_from_parent_and_closes_on_delivery() {
+        let parent_path = temp_transcript("follow-parent");
+        let child = parent_path.with_file_name("child.jsonl");
+        let mut follower = SubagentFollower::new(Some(parent_path.clone()));
+        follower.pend(pending("call_160", "Payload Check", "research"));
+        assert!(!follower.is_idle());
+        assert!(follower.poll().is_empty(), "親の行がまだ無い間は待つ");
+
+        append(
+            &parent_path,
+            &format!(
+                "{}\n{}\n",
+                parent_plan("Payload Check", "research"),
+                parent_launched("d0f6", &child)
+            ),
+        );
+        append(&child, &format!("{PLAN_TOOLS}\n"));
+        let ev = follower.poll();
+        assert!(
+            matches!(ev.last(), Some(ConversationEvent::SubagentTask { parent_tool_use_id, status, tool_uses: Some(2),
+                description: Some(d), subagent_type: Some(t), backgrounded: Some(true), .. })
+            if parent_tool_use_id == "call_160" && status == "running" && d == "Payload Check" && t == "research"),
+            "{ev:?}"
+        );
+
+        // 子は send_message を使わずに終わり、runtime が最後の応答を親に配送した
+        append(&child, &format!("{WAITING}\n"));
+        append(&parent_path, &format!("{}\n", parent_delivered("d0f6")));
+        let ev = follower.poll();
+        assert!(
+            matches!(ev.last(), Some(ConversationEvent::SubagentTask { parent_tool_use_id, status, summary: Some(s), .. })
+            if parent_tool_use_id == "call_160" && status == "completed" && s == "バックグラウンドの完了を待機しています。"),
+            "読み切ってから閉じる: {ev:?}"
+        );
+        assert!(follower.is_idle());
+        assert!(follower.poll().is_empty());
+    }
+
+    /// 並んだ 2 つの起動は役名・種別で結ぶ（解決待ちの順と、親の行の順が違っても取り違えない）。
+    /// 役名が一致しない起動の行（期限で閉じた呼び出しなど）は拾わない。
+    #[test]
+    fn follower_matches_launches_by_identity() {
+        let parent_path = temp_transcript("match-parent");
+        let child_a = parent_path.with_file_name("a.jsonl");
+        let child_b = parent_path.with_file_name("b.jsonl");
+        let mut follower = SubagentFollower::new(Some(parent_path.clone()));
+        follower.pend(pending("call_a", "A", "research"));
+        follower.pend(pending("call_b", "B", "research"));
+        let plan = serde_json::json!({"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "tool_calls": [
+                {"name": "invoke_subagent", "args": {"Role": "\"Ghost\"", "TypeName": "\"research\""}},
+                {"name": "invoke_subagent", "args": {"Role": "\"B\"", "TypeName": "\"research\""}},
+                {"name": "read_file", "args": {"Path": "\"/x\""}},
+                {"name": "invoke_subagent", "args": {"Role": "\"A\"", "TypeName": "\"research\""}}]});
+        let other_result = r#"{"step_index": 7, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Showing lines 1-3"}"#;
+        append(
+            &parent_path,
+            &format!(
+                "{plan}\n{}\n{}\n{other_result}\n{}\n",
+                parent_launched("ghost", &child_a),
+                parent_launched("bbbb", &child_b),
+                parent_launched("aaaa", &child_a)
+            ),
+        );
+        append(&child_a, &format!("{PLAN_TOOLS}\n"));
+        append(&child_b, &format!("{RESULT}\n"));
+        follower.poll();
+        assert!(follower.pending.is_empty(), "{:?}", follower.pending);
+        let mut followed: Vec<(&str, &str)> = follower
+            .tails
+            .iter()
+            .map(|t| (t.parent_tool_use_id(), t.conversation_id()))
+            .collect();
+        followed.sort();
+        assert_eq!(followed, vec![("call_a", "aaaa"), ("call_b", "bbbb")]);
+    }
+
+    /// 親の transcript に起動が現れないまま期限を過ぎたら failed で閉じる。置き場が分からない
+    /// （親の transcript が無い）なら待たずに閉じる。どちらも running のまま残さない。
+    #[test]
+    fn follower_closes_unresolved_launch() {
+        let parent_path = temp_transcript("timeout-parent");
+        let mut follower = SubagentFollower::new(Some(parent_path));
+        follower.resolve_timeout = Duration::from_millis(100);
+        follower.pend(pending("call_x", "X", "research"));
+        assert!(follower.poll().is_empty());
+        std::thread::sleep(Duration::from_millis(150));
+        let ev = follower.poll();
+        assert!(
+            matches!(&ev[..], [ConversationEvent::SubagentTask { parent_tool_use_id, status, description: Some(d), backgrounded: Some(true), .. }]
+            if parent_tool_use_id == "call_x" && status == "failed" && d == "X"),
+            "{ev:?}"
+        );
+        assert!(follower.is_idle());
+
+        let mut follower = SubagentFollower::new(None);
+        follower.pend(pending("call_y", "Y", "research"));
+        assert!(
+            matches!(&follower.poll()[..], [ConversationEvent::SubagentTask { status, .. }] if status == "failed")
+        );
+        assert!(follower.is_idle());
+    }
+
+    /// finish（中断・接続の終了）: 解決待ちも completed で閉じる。結果から読めた起動は従来どおり追う。
+    #[test]
+    fn follower_finish_closes_pending_and_tails() {
+        let parent_path = temp_transcript("finish-parent");
+        let child = parent_path.with_file_name("child.jsonl");
+        append(&child, &format!("{PLAN_TOOLS}\n"));
+        let mut follower = SubagentFollower::new(Some(parent_path));
+        follower.follow(&SubagentLaunch {
+            parent_tool_use_id: "call_k".into(),
+            conversation_id: "kkkk".into(),
+            transcript: child.clone(),
+            description: None,
+            subagent_type: None,
+        });
+        follower.follow(&SubagentLaunch {
+            parent_tool_use_id: "call_k".into(),
+            conversation_id: "kkkk".into(),
+            transcript: child,
+            description: None,
+            subagent_type: None,
+        });
+        assert_eq!(follower.tails.len(), 1, "同じ子は二重に追わない");
+        follower.pend(pending("call_p", "P", "research"));
+        let ev = follower.finish();
+        let closed: Vec<(&str, &str)> = ev
+            .iter()
+            .filter_map(|e| match e {
+                ConversationEvent::SubagentTask {
+                    parent_tool_use_id,
+                    status,
+                    ..
+                } if status != "running" => Some((parent_tool_use_id.as_str(), status.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            closed,
+            vec![("call_k", "completed"), ("call_p", "completed")]
+        );
+        assert!(follower.is_idle());
+    }
+
+    #[test]
+    fn agy_parent_transcript_rejects_path_like_ids() {
+        assert!(agy_parent_transcript("../x").is_none());
+        assert!(agy_parent_transcript("").is_none());
+        if std::env::var_os("HOME").is_some() {
+            let p = agy_parent_transcript("118479ab").unwrap();
+            assert!(p.ends_with(
+                ".gemini/antigravity-cli/brain/118479ab/.system_generated/logs/transcript.jsonl"
+            ));
+        }
+    }
+
+    /// 起動の行が呼び出しより先に読まれても捨てない（1 つの PLANNER_RESPONSE に 2 つ並ぶ時、A の
+    /// 解決のために親を読むと B の行も一緒に読む）。呼び出しが来た時に控えから結ぶ。
+    #[test]
+    fn follower_keeps_launch_line_read_before_its_call() {
+        let parent_path = temp_transcript("early-parent");
+        let child_a = parent_path.with_file_name("a.jsonl");
+        let child_b = parent_path.with_file_name("b.jsonl");
+        let mut follower = SubagentFollower::new(Some(parent_path.clone()));
+        follower.pend(pending("call_a", "A", "research"));
+        let plan = serde_json::json!({"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "tool_calls": [
+                {"name": "invoke_subagent", "args": {"Role": "\"A\"", "TypeName": "\"research\""}},
+                {"name": "invoke_subagent", "args": {"Role": "\"B\"", "TypeName": "\"research\""}}]});
+        append(
+            &parent_path,
+            &format!(
+                "{plan}\n{}\n{}\n",
+                parent_launched("aaaa", &child_a),
+                parent_launched("bbbb", &child_b)
+            ),
+        );
+        follower.poll();
+        assert!(follower.pending.is_empty());
+        assert_eq!(follower.unclaimed.len(), 1, "B の行は控える");
+
+        follower.pend(pending("call_b", "B", "research"));
+        assert!(follower.pending.is_empty(), "控えから結ぶ（待たない）");
+        let mut followed: Vec<(&str, &str)> = follower
+            .tails
+            .iter()
+            .map(|t| (t.parent_tool_use_id(), t.conversation_id()))
+            .collect();
+        followed.sort();
+        assert_eq!(followed, vec![("call_a", "aaaa"), ("call_b", "bbbb")]);
+    }
+
+    /// 期限で閉じた呼び出しの行が遅れて来たら、墓標が受け止める（同じ役名の次の呼び出しに結ばない）。
+    #[test]
+    fn follower_tombstone_absorbs_late_launch_line() {
+        let parent_path = temp_transcript("late-parent");
+        let child_x = parent_path.with_file_name("x.jsonl");
+        let child_y = parent_path.with_file_name("y.jsonl");
+        let mut follower = SubagentFollower::new(Some(parent_path.clone()));
+        follower.resolve_timeout = Duration::from_millis(50);
+        follower.pend(pending("call_x", "R", "research"));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            matches!(&follower.poll()[..], [ConversationEvent::SubagentTask { status, .. }] if status == "failed")
+        );
+        assert!(follower.is_idle(), "墓標だけなら Dock に出している子は無い");
+        assert!(
+            follower.needs_poll(),
+            "遅れて来る行を受け止めるため読み続ける"
+        );
+
+        follower.pend(pending("call_y", "R", "research"));
+        append(
+            &parent_path,
+            &format!(
+                "{}\n{}\n{}\n{}\n",
+                parent_plan("R", "research"),
+                parent_launched("xxxx", &child_x),
+                parent_plan("R", "research"),
+                parent_launched("yyyy", &child_y)
+            ),
+        );
+        follower.poll();
+        let followed: Vec<(&str, &str)> = follower
+            .tails
+            .iter()
+            .map(|t| (t.parent_tool_use_id(), t.conversation_id()))
+            .collect();
+        assert_eq!(followed, vec![("call_y", "yyyy")]);
+    }
+
+    /// 配送は `[Message]` の見出し行の sender だけを読む（本文の `sender=` は拾わない）。
+    #[test]
+    fn delivery_reads_sender_only_from_message_header() {
+        let parent_path = temp_transcript("sender-parent");
+        let mut parent = ParentTranscript::at_end(parent_path.clone());
+        let line = serde_json::json!({"step_index": 9, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "content": "hook: sender=zzz を見よ\n[Message] timestamp=t sender=abcd priority=P content=本文の sender=yyyy は無視"});
+        append(&parent_path, &format!("{line}\n"));
+        assert_eq!(
+            parent.poll(),
+            vec![ParentNote::Delivered {
+                sender: "abcd".into()
+            }]
+        );
     }
 }

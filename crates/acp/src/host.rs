@@ -38,7 +38,7 @@ use crate::session_meta::{
     extract_available_commands, extract_current_mode, extract_init_commands, extract_session_meta,
     extract_usage_update,
 };
-use crate::subagent::TranscriptTail;
+use crate::subagent::SubagentFollower;
 use crate::translate::AcpTranslator;
 
 /// stderr の 1 行として溜める上限。超えたら改行を待たずに渡す。
@@ -114,7 +114,16 @@ pub struct HostOptions {
     /// 続きとして後の指示を取り込む。grok は受理して順に答える。設計書 01「steer」）。false（既定）は
     /// 従来どおり、turn の終わりを待って 1 件ずつ送る。
     pub steer: bool,
+    /// 親の会話の sessionId から、その会話の transcript（agy の子の起動と配送が書かれる）の path を出す。
+    /// agy 1.5.20 は `invoke_subagent` の結果に子の transcript を載せないので、ここから解決する
+    /// （[`crate::subagent::SubagentFollower`]）。既定は agy の置き場（[`crate::subagent::agy_parent_transcript`]）。
+    pub parent_transcript: ParentTranscriptPath,
+    /// 子の transcript を親の transcript から解決するのを待つ上限。超えたら子を failed で閉じる。
+    pub subagent_resolve_timeout: Duration,
 }
+
+/// 親の会話の transcript の path の出し方（[`HostOptions::parent_transcript`]）。
+pub type ParentTranscriptPath = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 
 impl Default for HostOptions {
     fn default() -> Self {
@@ -130,6 +139,8 @@ impl Default for HostOptions {
             on_stderr: Arc::new(|_| {}),
             history_limits: HistoryLimits::default(),
             steer: false,
+            parent_transcript: Arc::new(crate::subagent::agy_parent_transcript),
+            subagent_resolve_timeout: crate::subagent::DEFAULT_RESOLVE_TIMEOUT,
         }
     }
 }
@@ -996,9 +1007,9 @@ struct Connection {
     /// 最初の中断で立て、turn の終わりで下ろす。
     cancel_deadline: Option<tokio::time::Instant>,
     initializing: bool,
-    /// 追っている agy の子（`invoke_subagent`）の transcript。親の turn を跨いで追う
+    /// 追っている agy の子（`invoke_subagent`）の transcript と、解決待ちの起動。親の turn を跨いで追う
     /// （agy は子の完了を待たずに親の turn を閉じる）。閉じるのは子の完了・中断・接続の終了。
-    subagents: Vec<TranscriptTail>,
+    subagents: SubagentFollower,
     pending_elicitations: HashMap<
         String,
         (
@@ -1093,7 +1104,11 @@ async fn establish(
         init_deferred: false,
         cancel_deadline: None,
         initializing: true,
-        subagents: Vec::new(),
+        subagents: {
+            let mut follower = SubagentFollower::new((ctx.options.parent_transcript)(&session_id));
+            follower.resolve_timeout = ctx.options.subagent_resolve_timeout;
+            follower
+        },
         pending_elicitations: HashMap::new(),
     };
     {
@@ -1320,7 +1335,7 @@ impl Connection {
                         }
                     }
                 },
-                _ = subagent_poll.tick(), if !self.subagents.is_empty() => {
+                _ = subagent_poll.tick(), if self.subagents.needs_poll() => {
                     self.poll_subagents(ctx);
                 }
                 () = cx.incoming_closed() => {
@@ -1481,8 +1496,9 @@ impl Connection {
         }
         let events = self.translator.ingest(update);
         let launches = self.translator.take_launches();
+        let pending = self.translator.take_pending_launches();
         if replay {
-            // 過去の会話の子の transcript は追わない（launches は捨てる）。子の event は控えに
+            // 過去の会話の子の transcript は追わない（launches / pending は捨てる）。子の event は控えに
             // 入れても History が落とすので（Subagent は揮発の表示）、再生では tool 行だけが残る。
             let mut shared = ctx.shared();
             for event in events {
@@ -1501,7 +1517,14 @@ impl Connection {
                 transcript = %launch.transcript.display(),
                 "agy の子の transcript を追い始める"
             );
-            self.subagents.push(TranscriptTail::new(&launch));
+            self.subagents.follow(&launch);
+        }
+        for launch in pending {
+            tracing::debug!(
+                tool_use_id = %launch.parent_tool_use_id,
+                "agy の子の起動の結果に transcript が無い。親の transcript から解決する"
+            );
+            self.subagents.pend(launch);
         }
         for event in events {
             // host が出した発話の写し。UI は送信の時に表示済みで、控えにも入れてある。
@@ -1515,32 +1538,24 @@ impl Connection {
         }
     }
 
-    /// 追っている子の transcript を読み、新しい step を出す。閉じた子は外す。
+    /// 追っている子の transcript（と親の transcript）を読み、新しい step を出す。閉じた子は外す。
     fn poll_subagents(&mut self, ctx: &Arc<Ctx>) {
-        for tail in &mut self.subagents {
-            for event in tail.poll() {
-                emit_recorded(ctx, event);
-            }
+        for event in self.subagents.poll() {
+            emit_recorded(ctx, event);
         }
-        self.subagents.retain(|tail| !tail.is_done());
     }
 
-    /// 親に動きがあった。止まっている子を閉じる（[`TranscriptTail::on_parent_activity`]）。
+    /// 親に動きがあった。止まっている子を閉じる（[`crate::subagent::TranscriptTail::on_parent_activity`]）。
     fn note_parent_activity(&mut self, ctx: &Arc<Ctx>) {
-        for tail in &mut self.subagents {
-            for event in tail.on_parent_activity() {
-                emit_recorded(ctx, event);
-            }
+        for event in self.subagents.on_parent_activity() {
+            emit_recorded(ctx, event);
         }
-        self.subagents.retain(|tail| !tail.is_done());
     }
 
-    /// 子の追従をやめる。読み残しを出してから、まだ閉じていない子を completed で閉じる。
+    /// 子の追従をやめる。読み残しを出してから、まだ閉じていない子と解決待ちを completed で閉じる。
     fn finish_subagents(&mut self, ctx: &Arc<Ctx>) {
-        for mut tail in self.subagents.drain(..) {
-            for event in tail.finish() {
-                emit_recorded(ctx, event);
-            }
+        for event in self.subagents.finish() {
+            emit_recorded(ctx, event);
         }
     }
 

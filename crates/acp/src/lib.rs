@@ -15,6 +15,6 @@ pub use config::{AcpConfigChoice, AcpConfigOption, AcpConfigView};
 pub use history::{HistoryLimits, HistorySnapshot};
 pub use host::{
     AcpClientHost, Connector, HostError, HostOptions, LaunchContext, LoadFallback,
-    ProcessConnector, PromptImage,
+    ParentTranscriptPath, ProcessConnector, PromptImage,
 };
 pub use permission::PermissionDecision;
