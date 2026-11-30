@@ -3177,3 +3177,116 @@ async fn replayed_invoke_subagent_is_not_followed() {
         );
     }
 }
+
+/// agy 1.5.20 の実機の形（2026-11-29 に wire を採取）: 起動の `tool_call_update` に `content` が無い。
+fn invoke_subagent_updates_without_content(id: &str) -> Vec<Value> {
+    let input =
+        json!({"Prompt": "Reply with OK.", "Role": "Payload Check", "TypeName": "research"});
+    vec![
+        json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": "invoke_subagent",
+               "title": "Run invoke_subagent", "status": "in_progress", "rawInput": input}),
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "name": "invoke_subagent",
+               "args": input, "status": "completed", "kind": "other",
+               "title": "Run invoke_subagent", "rawInput": input}),
+    ]
+}
+
+/// 親の transcript を test の path に向ける。
+fn with_parent_transcript(path: PathBuf, resolve_timeout: Duration) -> HostOptions {
+    HostOptions {
+        parent_transcript: Arc::new(move |_| Some(path.clone())),
+        subagent_resolve_timeout: resolve_timeout,
+        ..HostOptions::default()
+    }
+}
+
+/// 結果に子の transcript が無くても、親の transcript の起動の行（実測 agy 1.5.20、親 118479ab の
+/// step 4 / 5）から子を解決して追う。子の報告の配送（step 7 の `sender=`）で completed に閉じる。
+#[tokio::test]
+async fn invoke_subagent_without_content_is_resolved_from_parent_transcript() {
+    let parent = subagent_transcript("nocontent-parent");
+    let child = subagent_transcript("nocontent-child");
+    let mut f = start(
+        vec![Script {
+            turns: [Turn {
+                updates: invoke_subagent_updates_without_content("call_160"),
+                ..Turn::default()
+            }]
+            .into(),
+            ..Script::default()
+        }],
+        with_parent_transcript(parent.clone(), Duration::from_secs(30)),
+    );
+    f.host.submit("調べさせて", &[]).unwrap();
+    let events = f.until_turn_end().await;
+    assert!(
+        events.iter().any(
+            |e| matches!(e, E::SubagentTask { parent_tool_use_id, status, .. }
+            if parent_tool_use_id == "call_160" && status == "running")
+        ),
+        "{events:?}"
+    );
+
+    // agy が親の transcript に起動の結果を書き、子が動き始める
+    append_line(
+        &parent,
+        &json!({"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "tool_calls": [{"name": "invoke_subagent", "args": {
+                    "Prompt": "\"Reply with OK.\"", "Role": "\"Payload Check\"", "TypeName": "\"research\""}}]}),
+    );
+    append_line(
+        &parent,
+        &json!({"step_index": 5, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                "content": format!("Created At: x\nCompleted At: y\nCreated the following subagent:\n{{\n  \"conversationId\":  \"d0f6\",\n  \"logAbsoluteUri\":  \"file://{}\",\n  \"workspaceUris\":  []\n}}\nThe subagent will send you a message when it has completed its task.", child.display())}),
+    );
+    append_line(&child, &child_plan_with_tool());
+    let events = f
+        .until(|e| matches!(e, E::SubagentTask { status, tool_uses: Some(1), .. } if status == "running"))
+        .await;
+    assert!(
+        matches!(events.last(), Some(E::SubagentTask { parent_tool_use_id, description: Some(d), subagent_type: Some(t), backgrounded: Some(true), .. })
+            if parent_tool_use_id == "call_160" && d == "Payload Check" && t == "research"),
+        "{events:?}"
+    );
+
+    // 子は最後の応答で止まり、runtime がそれを親に配送した
+    append_line(
+        &child,
+        &json!({"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "OK."}),
+    );
+    append_line(
+        &parent,
+        &json!({"step_index": 7, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-29T07:49:48Z sender=d0f6 priority=MESSAGE_PRIORITY_HIGH content=OK.\n</SYSTEM_MESSAGE>"}),
+    );
+    let events = f.until(|e| is_subagent_status(e, "completed")).await;
+    assert!(
+        matches!(events.last(), Some(E::SubagentTask { parent_tool_use_id, summary: Some(s), .. }) if parent_tool_use_id == "call_160" && s == "OK."),
+        "{events:?}"
+    );
+}
+
+/// 親の transcript に起動が現れないまま期限を過ぎたら failed で閉じる（Dock に running のまま残さない）。
+#[tokio::test]
+async fn unresolved_invoke_subagent_is_closed_after_timeout() {
+    let parent = subagent_transcript("nocontent-timeout");
+    let mut f = start(
+        vec![Script {
+            turns: [Turn {
+                updates: invoke_subagent_updates_without_content("call_t"),
+                ..Turn::default()
+            }]
+            .into(),
+            ..Script::default()
+        }],
+        with_parent_transcript(parent, Duration::from_millis(300)),
+    );
+    f.host.submit("go", &[]).unwrap();
+    f.until_turn_end().await;
+    let events = f.until(|e| is_subagent_status(e, "failed")).await;
+    assert!(
+        matches!(events.last(), Some(E::SubagentTask { parent_tool_use_id, description: Some(d), backgrounded: Some(true), .. })
+            if parent_tool_use_id == "call_t" && d == "Payload Check"),
+        "{events:?}"
+    );
+}

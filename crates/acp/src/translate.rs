@@ -17,14 +17,14 @@
 //! | `tool_call` | `ToolCall`（ACP 標準形 {toolCallId, title, kind, rawInput}）。status が completed / failed なら `ToolCallUpdate` も続ける（`session/load` の流れはこの形、agy 1.5.11 実測） |
 //! | `tool_call_update` | `ToolCallUpdate`（status=failed → is_error。started 未観測なら ToolCall 補完。`content` は text / diff 両対応） |
 //! | `plan` | `Plan`（{entries: [{content, status}]}） |
-//! | `tool_call` / `tool_call_update` の `invoke_subagent`（agy） | `ToolCall` の直後に `SubagentTask`（running・background）+ `SubagentMessage`（Prompt）。completed の結果から読んだ子の transcript は [`AcpTranslator::take_launches`]（追うのは host、[`crate::subagent`]） |
+//! | `tool_call` / `tool_call_update` の `invoke_subagent`（agy） | `ToolCall` の直後に `SubagentTask`（running・background）+ `SubagentMessage`（Prompt）。completed の結果から読んだ子の transcript は [`AcpTranslator::take_launches`]、読めなかった起動は [`AcpTranslator::take_pending_launches`]（追うのは host、[`crate::subagent`]） |
 //! | その他（usage_update / session_info_update / available_commands_update / x.ai 拡張等） | 無視（メタ情報は host 側で処理、知らない通知は読み飛ばす） |
 
 use std::collections::{HashMap, HashSet};
 
 use agent_chat_protocol::{ConversationEvent, PlanEntry};
 
-use crate::subagent::{self, SubagentLaunch};
+use crate::subagent::{self, PendingLaunch, SubagentLaunch};
 
 /// content block（{type:"text", text}）から text を取り出す（それ以外の type は無視）。
 fn content_text(content: &serde_json::Value) -> Option<String> {
@@ -144,6 +144,9 @@ pub struct AcpTranslator {
     subagent_tools: HashMap<String, (Option<String>, Option<String>)>,
     /// 結果から読めた子の起動（[`Self::take_launches`] で host が受け取る）。
     launches: Vec<SubagentLaunch>,
+    /// 結果から読めなかった子の起動（[`Self::take_pending_launches`]）。agy 1.5.20 の実機は
+    /// `tool_call_update` に `content` を載せないので、こちらになる。
+    pending_launches: Vec<PendingLaunch>,
 }
 
 /// `user_message_chunk` 1 件。
@@ -168,6 +171,12 @@ impl AcpTranslator {
         std::mem::take(&mut self.launches)
     }
 
+    /// 結果まで来たが、結果の本文から子の transcript を読めなかった `invoke_subagent`（取り出した分は消える）。
+    /// 子は親の transcript から解決する（[`subagent::SubagentFollower`]）。
+    pub fn take_pending_launches(&mut self) -> Vec<PendingLaunch> {
+        std::mem::take(&mut self.pending_launches)
+    }
+
     /// `invoke_subagent` の開始なら、子の開始の event を足して id を控える。
     fn note_subagent_start(
         &mut self,
@@ -183,7 +192,8 @@ impl AcpTranslator {
         }
     }
 
-    /// 終わった tool が `invoke_subagent` なら、結果の本文から子の起動を読んで控える。
+    /// 終わった tool が `invoke_subagent` なら、結果の本文から子の起動を読んで控える。読めなければ
+    /// 解決待ちとして控える（completed の時だけ。failed / cancelled の子は開始の event で閉じている）。
     fn note_subagent_result(&mut self, id: &str, status: &str, result: &ConversationEvent) {
         let Some((description, subagent_type)) = self.subagent_tools.remove(id) else {
             return;
@@ -191,14 +201,23 @@ impl AcpTranslator {
         if status != "completed" {
             return;
         }
-        if let ConversationEvent::ToolCallUpdate { content, .. } = result
-            && let Some(launch) = subagent::parse_launch(id, content)
-        {
-            self.launches.push(subagent::SubagentLaunch {
+        let launch = match result {
+            ConversationEvent::ToolCallUpdate { content, .. } => {
+                subagent::parse_launch(id, content)
+            }
+            _ => None,
+        };
+        match launch {
+            Some(launch) => self.launches.push(subagent::SubagentLaunch {
                 description,
                 subagent_type,
                 ..launch
-            });
+            }),
+            None => self.pending_launches.push(PendingLaunch {
+                parent_tool_use_id: id.to_string(),
+                description,
+                subagent_type,
+            }),
         }
     }
 
@@ -770,10 +789,55 @@ mod tests {
         );
         assert!(tr.take_launches().is_empty(), "取り出した分は消える");
 
+        assert!(
+            tr.take_pending_launches().is_empty(),
+            "読めた起動は解決待ちにしない"
+        );
+
         // 普通の tool の結果に同じ文があっても読まない
         tr.ingest(&serde_json::json!({"sessionUpdate": "tool_call", "toolCallId": "o1", "title": "cat", "status": "in_progress"}));
         tr.ingest(&serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "o1", "status": "completed",
             "content": [{"type": "content", "content": {"type": "text", "text": text}}]}));
         assert!(tr.take_launches().is_empty());
+        assert!(tr.take_pending_launches().is_empty());
+    }
+
+    /// agy 1.5.20 の実機の形（2026-11-29 に wire を採取）: `tool_call_update` に `content` が無い。
+    /// 結果の本文は `completed` だけになり子を読めないので、解決待ちとして名前・種別ごと控える。
+    /// failed の起動は解決待ちにしない（開始の event が failed で閉じている）。
+    #[test]
+    fn invoke_subagent_without_content_is_pended() {
+        let mut tr = AcpTranslator::new();
+        let input =
+            serde_json::json!({"Prompt": "...", "Role": "Payload Check", "TypeName": "research"});
+        tr.ingest(&serde_json::json!({"sessionUpdate": "tool_call", "toolCallId": "call_160", "name": "invoke_subagent",
+            "title": "Run invoke_subagent", "status": "in_progress", "rawInput": input}));
+        let ev = tr.ingest(
+            &serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "call_160",
+            "name": "invoke_subagent", "args": input, "status": "completed", "kind": "other",
+            "title": "Run invoke_subagent", "rawInput": input}),
+        );
+        assert!(
+            matches!(&ev[..], [ConversationEvent::ToolCallUpdate { content, is_error: false, .. }] if content == "completed"),
+            "{ev:?}"
+        );
+        assert!(tr.take_launches().is_empty());
+        assert_eq!(
+            tr.take_pending_launches(),
+            vec![PendingLaunch {
+                parent_tool_use_id: "call_160".into(),
+                description: Some("Payload Check".into()),
+                subagent_type: Some("research".into()),
+            }]
+        );
+        assert!(
+            tr.take_pending_launches().is_empty(),
+            "取り出した分は消える"
+        );
+
+        tr.ingest(&serde_json::json!({"sessionUpdate": "tool_call", "toolCallId": "f1", "name": "invoke_subagent",
+            "status": "in_progress", "rawInput": input}));
+        tr.ingest(&serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "f1", "status": "failed"}));
+        assert!(tr.take_pending_launches().is_empty());
     }
 }
