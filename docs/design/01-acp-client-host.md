@@ -274,6 +274,9 @@ impl AcpClientHost {
     pub fn subscribe(&self) -> broadcast::Receiver<ConversationEvent>;
     /// 画像は {media_type, data(base64)}（VP の ImageInput / codex_input と同じ形）
     pub fn submit(&self, text: &str, images: &[PromptImage]) -> Result<()>;
+    /// 画像・音声・PDF・動画を MIME で block に分けて送る（「添付」）
+    pub fn submit_with_attachments(&self, text: &str, attachments: Vec<PromptAttachment>) -> Result<()>;
+    pub async fn prompt_capabilities(&self) -> Result<PromptCapabilities>;
     pub fn interrupt(&self) -> Result<()>;
     pub async fn set_config(&self, id: &str, value: &str) -> Result<Vec<AcpConfigOption>>;
     pub fn config_view(&self) -> Option<AcpConfigView>;
@@ -434,6 +437,45 @@ model は呼ばずに測った。「prompt に載る」は、隔離した `HOME`
   直後」で切るので、写る可能性がある）
 - 会話の圧縮（`/compact`）の後に、古い `step-<n>` で分岐できるか
 - agy 以外の engine の `session/fork`
+
+### 添付（画像・音声・PDF・動画、2026-12-24、agy 1.6.4）
+
+`submit_with_attachments` が MIME から content block を選ぶ（`crates/acp/src/attachment.rs`）。
+
+| MIME | block | 要る能力（`promptCapabilities`） |
+|---|---|---|
+| `image/*` | `image` | `image` |
+| `audio/*` | `audio` | `audio` |
+| ほか（`application/pdf`・`video/*`） | `resource`（`{uri, mimeType, blob}`） | `embeddedContext` |
+
+- engine が名乗っていない種類が 1 つでもあれば、発話ごと断る。送れる分だけを送ると、利用者には全部届いたように見える
+- 能力は `initialize` の応答で分かる。`submit` 系は待たない契約なので、待つ口を `prompt_capabilities()` に分けた。
+  分かる前の `submit_with_attachments` は断る。送る前に自分で確かめる呼び手は `PromptCapabilities::supports(media_type)` を使う
+- 今までの `submit(text, images)` は能力を見ない（変えていない）
+- **大きさの上限と MIME の一覧は、この crate では見ない**。ACP に宣言の口が無く、engine ごとに違う
+
+#### 実測（agy 1.6.4、`agy acp` に直接 JSON-RPC を送った）
+
+| 項目 | 結果 |
+|---|---|
+| `promptCapabilities` | `image` / `audio` / `embeddedContext` がすべて true（1.5.9 では `audio` が false） |
+| 中身の認識（既定の model、Gemini Neon High） | PDF の文字・音声の単語・動画の色の順を、tool を使わずに答えた |
+| 1 件の上限 | 復号後 20 MiB ちょうどは通る。+1 byte で `-32602` `media exceeds 20MB limit` |
+| 1 発話の合計（画像も数える） | 30 MiB ちょうどは通る。+1 byte で `-32602` `total inline media exceeds 30MB limit` |
+| 音声の MIME | `wav` `x-wav` `mpeg` `ogg` `opus` `flac` `mp4` `x-m4a` `aac` `aiff` `webm` は読めた |
+| 動画の MIME | `mp4` `quicktime` `webm` `x-matroska` `x-msvideo` `x-m4v` `mpeg` は読めた（それぞれの形式の実物。`x-m4v` だけは中身が mp4） |
+| 知らない MIME（`audio/zzz`、resource の `application/zip`） | **エラーにならず、黙って落ちる**（model には「省いた」としか伝わらない） |
+| Claude 系の model（`claude-sonnet-5-5`） | PDF と動画は読めた。音声は落ちる（エラーにならない） |
+| `resource` の `uri` | model には見えない（名前を聞いても答えられない）。エラーの文には出る |
+| load し直した会話 | 流れには text だけが戻る。添付の中身は会話に残っていて、続けて聞くと答える |
+
+素材の作り方（`e2e_pdf_audio_and_video_attachments`、`AGY_E2E_MEDIA` に directory を渡す）:
+
+```bash
+say -o a.aiff "The secret word is pineapple" && afconvert -f WAVE -d LEI16@16000 a.aiff a.wav
+echo 'The secret codeword in this PDF is FLAMINGO-42.' > p.txt && cupsfilter -i text/plain -m application/pdf p.txt > p.pdf
+ffmpeg -f lavfi -i color=red:s=320x240:d=2 -f lavfi -i color=blue:s=320x240:d=2 -filter_complex "[0][1]concat=n=2" -pix_fmt yuv420p v.mp4
+```
 
 ## Implementation
 

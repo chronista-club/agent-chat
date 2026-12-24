@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use agent_chat_acp::{
     AcpClientHost, Connector, HistoryLimits, HostError, HostOptions, LoadFallback,
-    PermissionDecision, PromptImage, fork_session_with,
+    PermissionDecision, PromptAttachment, PromptCapabilities, PromptImage, fork_session_with,
 };
 use agent_chat_protocol::{ConversationEvent as E, TurnUsage};
 use agent_client_protocol::{Channel, RawJsonRpcMessage, RawJsonRpcParams, TransportFrame};
@@ -999,6 +999,120 @@ async fn queued_prompts_go_one_at_a_time_with_images() {
         f.host.history().await.unwrap().events,
         [user("first"), msg("1"), user("second"), msg("2")]
     );
+}
+
+fn attachment(media_type: &str) -> PromptAttachment {
+    PromptAttachment {
+        uri: "file:///work/a%20b".into(),
+        media_type: media_type.into(),
+        data: "AAAA".into(),
+    }
+}
+
+fn prompt_capabilities(value: Value) -> Script {
+    Script {
+        capabilities: json!({"promptCapabilities": value}),
+        ..Script::default()
+    }
+}
+
+/// 添付は MIME で block を選ぶ: 画像は image、音声は audio、ほかは resource（blob）。形は agy 1.6.4 で確かめた。
+#[tokio::test]
+async fn attachments_become_the_block_for_their_media_type() {
+    let mut f = start(
+        vec![prompt_capabilities(
+            json!({"image": true, "audio": true, "embeddedContext": true}),
+        )],
+        HostOptions::default(),
+    );
+    assert_eq!(
+        f.host.prompt_capabilities().await.unwrap(),
+        PromptCapabilities {
+            image: true,
+            audio: true,
+            embedded_context: true
+        }
+    );
+    let attachments = ["image/png", "audio/wav", "application/pdf", "video/mp4"]
+        .map(attachment)
+        .to_vec();
+    f.host.submit_with_attachments("look", attachments).unwrap();
+    f.until_turn_end().await;
+    let resource = |mime: &str| {
+        json!({"type": "resource", "resource":
+            {"uri": "file:///work/a%20b", "mimeType": mime, "blob": "AAAA"}})
+    };
+    assert_eq!(
+        f.params_of("session/prompt")[0]["prompt"],
+        json!([
+            {"type": "text", "text": "look"},
+            {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+            {"type": "audio", "data": "AAAA", "mimeType": "audio/wav"},
+            resource("application/pdf"),
+            resource("video/mp4"),
+        ])
+    );
+    assert_eq!(f.host.history().await.unwrap().events, [user("look")]);
+}
+
+/// 名乗っていない種類の添付は、発話ごと断る。engine には何も送らず、控えにも残さない。
+#[tokio::test]
+async fn attachments_the_agent_does_not_advertise_are_refused_before_sending() {
+    let all = json!({"image": true, "audio": true, "embeddedContext": true});
+    for (missing, media_type) in [
+        ("image", "image/png"),
+        ("audio", "audio/wav"),
+        ("embeddedContext", "application/pdf"),
+    ] {
+        let mut capabilities = all.clone();
+        capabilities[missing] = json!(false);
+        let f = start(
+            vec![prompt_capabilities(capabilities)],
+            HostOptions::default(),
+        );
+        f.host.prompt_capabilities().await.unwrap();
+        // 送れる添付と混ざっていても、送れる分だけを送らない。
+        let mixed = ["image/png", "audio/wav", "application/pdf"]
+            .map(attachment)
+            .to_vec();
+        let error = f.host.submit_with_attachments("look", mixed).unwrap_err();
+        assert!(error.to_string().contains(media_type), "{error}");
+        assert!(!f.host.is_busy());
+        assert!(f.host.history().await.unwrap().events.is_empty());
+        assert!(f.params_of("session/prompt").is_empty());
+    }
+}
+
+/// `promptCapabilities` を出さない agent は、どれも受け付けない扱い。画像だけの `submit` は今までどおり通す。
+#[tokio::test]
+async fn an_agent_without_prompt_capabilities_supports_no_attachment() {
+    let mut f = start(vec![Script::default()], HostOptions::default());
+    assert_eq!(
+        f.host.prompt_capabilities().await.unwrap(),
+        PromptCapabilities::default()
+    );
+    f.host
+        .submit_with_attachments("text only", Vec::new())
+        .unwrap();
+    f.until_turn_end().await;
+}
+
+/// 能力が分かる前の添付は断る（送れるか分からないまま待ちに積まない）。
+#[tokio::test]
+async fn attachments_before_the_capabilities_are_known_are_refused() {
+    let f = start(
+        vec![Script {
+            hang: true,
+            ..Script::default()
+        }],
+        HostOptions::default(),
+    );
+    assert!(
+        f.host
+            .submit_with_attachments("look", vec![attachment("audio/wav")])
+            .is_err()
+    );
+    assert!(!f.host.is_busy());
 }
 
 /// turn の最中に slash command が変わったら、`SessionInit` は turn の終わり（`TurnCompleted` の直前）に出し直す。

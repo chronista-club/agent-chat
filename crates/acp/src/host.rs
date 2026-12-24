@@ -32,6 +32,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 
+use crate::attachment::{PromptAttachment, PromptCapabilities};
 use crate::config::{AcpConfigOption, AcpConfigView, needs_apply, parse_config_options};
 use crate::fork::ForkSupport;
 use crate::history::{History, HistoryLimits, HistorySnapshot};
@@ -419,6 +420,8 @@ struct Shared {
     session_init: Option<ConversationEvent>,
     /// 今の接続の process の pid。
     pid: Option<u32>,
+    /// engine が `initialize` で名乗った添付の種類。最初の会話の確定まで None。
+    prompt_capabilities: Option<PromptCapabilities>,
     /// 受け取ってまだ engine に送っていない発話の本文（受け取った順）。`submit()` の時点で入れ、
     /// 送った時に控え（history）へ移す。中断で捨てた分はここから消す。
     ///
@@ -552,7 +555,8 @@ type Reply<T> = oneshot::Sender<Result<T, HostError>>;
 enum Command {
     Submit {
         text: String,
-        images: Vec<PromptImage>,
+        /// 本文の後ろに並べる添付。
+        attachments: Vec<ContentBlock>,
     },
     Interrupt,
     RespondElicitation {
@@ -656,6 +660,7 @@ impl AcpClientHost {
                 in_turn: false,
                 session_init: None,
                 pid: connector.pid(),
+                prompt_capabilities: None,
                 pending: VecDeque::new(),
             }),
             options,
@@ -676,13 +681,51 @@ impl AcpClientHost {
     /// 発話を送る。turn の最中なら、終わってから順に送る。
     ///
     /// 受け取った発話は、まだ engine に送っていなくても、`history()` / `attach()` の末尾に入る。
+    /// 画像は能力を見ずに送る。画像のほかも添えるなら [`Self::submit_with_attachments`]。
     pub fn submit(&self, text: &str, images: &[PromptImage]) -> Result<(), HostError> {
+        let blocks = images.iter().map(|image| {
+            ContentBlock::Image(ImageContent::new(
+                image.data.clone(),
+                image.media_type.clone(),
+            ))
+        });
+        self.enqueue(text, blocks.collect())
+    }
+
+    /// 発話を添付つきで送る。順送りと控えの扱いは [`Self::submit`] と同じ（控えに入るのは text だけ）。
+    ///
+    /// 1 つでも engine が名乗っていない種類があれば、発話ごと断る。能力がまだ分からない時も断るので、
+    /// 起動の直後は先に [`Self::prompt_capabilities`] を待つ。大きさは見ない（engine ごとの上限は呼び手が見る）。
+    pub fn submit_with_attachments(
+        &self,
+        text: &str,
+        attachments: Vec<PromptAttachment>,
+    ) -> Result<(), HostError> {
+        if attachments.is_empty() {
+            return self.enqueue(text, Vec::new());
+        }
+        let Some(capabilities) = self.ctx.shared().prompt_capabilities else {
+            return Err(if self.is_finished() {
+                self.dead()
+            } else {
+                HostError::Engine("engine の起動が終わるまで添付は送れません".to_string())
+            });
+        };
+        let blocks = attachments
+            .into_iter()
+            .map(|attachment| attachment.into_block(capabilities))
+            .collect::<Result<_, _>>()
+            .map_err(HostError::Engine)?;
+        self.enqueue(text, blocks)
+    }
+
+    fn enqueue(&self, text: &str, attachments: Vec<ContentBlock>) -> Result<(), HostError> {
         // 待ちへの追加と命令の送信を同じ lock の中で行う（待ちの順と命令の順をずらさない）。
         let mut shared = self.ctx.shared();
         shared.pending.push_back(text.to_string());
         let sent = self.send(Command::Submit {
             text: text.to_string(),
-            images: images.to_vec(),
+            attachments,
         });
         if sent.is_err() {
             shared.pending.pop_back();
@@ -728,6 +771,20 @@ impl AcpClientHost {
             options: shared.config.clone()?,
             error: shared.config_error.clone(),
         })
+    }
+
+    /// engine が受け付ける添付の種類。会話の確定まで待つ。
+    pub async fn prompt_capabilities(&self) -> Result<PromptCapabilities, HostError> {
+        let mut phase = self.ctx.phase.subscribe();
+        let settled = phase
+            .wait_for(|p| !matches!(p, Phase::Starting))
+            .await
+            .map_err(|_| self.dead())?
+            .clone();
+        match settled {
+            Phase::Failed(error) => Err(error),
+            _ => Ok(self.ctx.shared().prompt_capabilities.unwrap_or_default()),
+        }
     }
 
     /// engine の process の pid。`restart()` で process が替わったら新しい pid。
@@ -1137,7 +1194,7 @@ struct Connection {
     session_id: String,
     translator: AcpTranslator,
     fork: ForkSupport,
-    queue: VecDeque<(String, Vec<PromptImage>)>,
+    queue: VecDeque<(String, Vec<ContentBlock>)>,
     /// engine へ送って、まだ応答（`PromptResponse`）が返っていない `session/prompt` の数。
     /// 1 以上の間が turn の最中。steer（[`HostOptions::steer`]）では 2 以上になりうる: 後の
     /// prompt が前の prompt を引き継ぐと、engine は前の応答を先に返し、turn は後の応答で終わる。
@@ -1277,6 +1334,7 @@ async fn establish(
         let (model, mode) = extract_session_meta(&meta);
         let mut shared = ctx.shared();
         shared.session_id = Some(session_id.clone());
+        shared.prompt_capabilities = Some((&init.agent_capabilities.prompt_capabilities).into());
         shared.model = model;
         shared.mode = mode;
         shared.config = meta.get("configOptions").and_then(parse_config_options);
@@ -1423,8 +1481,8 @@ impl Connection {
                 command = commands.recv() => match command {
                     // 送り手（host）が無くなった。drop は止める合図も出すので、普通は上の枝で抜ける。
                     None => return Exit::Stop,
-                    Some(Command::Submit { text, images }) => {
-                        self.queue.push_back((text, images));
+                    Some(Command::Submit { text, attachments }) => {
+                        self.queue.push_back((text, attachments));
                         if let Err(message) = self.send_next(ctx) {
                             return Exit::Dead(message);
                         }
@@ -1582,15 +1640,11 @@ impl Connection {
 
     /// 待ちの先頭を 1 件送る。待ちが空なら false。
     fn send_one(&mut self, ctx: &Arc<Ctx>) -> Result<bool, String> {
-        let Some((text, images)) = self.queue.pop_front() else {
+        let Some((text, attachments)) = self.queue.pop_front() else {
             return Ok(false);
         };
         let mut blocks = vec![ContentBlock::Text(TextContent::new(text.clone()))];
-        blocks.extend(
-            images
-                .into_iter()
-                .map(|image| ContentBlock::Image(ImageContent::new(image.data, image.media_type))),
-        );
+        blocks.extend(attachments);
         self.session
             .send_prompt_blocks(blocks)
             .map_err(|e| e.to_string())?;

@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_chat_acp::{
-    AcpClientHost, HistorySnapshot, HostOptions, LaunchContext, PermissionDecision, PromptImage,
+    AcpClientHost, HistorySnapshot, HostOptions, LaunchContext, PermissionDecision,
+    PromptAttachment, PromptImage,
 };
 use agent_chat_protocol::ConversationEvent as E;
 use tokio::sync::broadcast;
@@ -560,4 +561,57 @@ async fn fork_in_place_and_into_another_directory() {
         assert_eq!(id(&child), forked, "新規の会話に逃げていない");
     }
     assert!(!parent.is_finished());
+}
+
+/// PDF・音声・動画を送り、model が中身を読めたかを答えで確かめる。素材は環境変数の directory に置く:
+/// `p.pdf`（合言葉 FLAMINGO-42）/ `a.wav`（"pineapple" と話す）/ `v.mp4`（赤 → 青）。作り方は設計書 01「添付」。
+#[tokio::test]
+#[ignore = "実機の agy と認証、AGY_E2E_MEDIA の素材が要る"]
+async fn e2e_pdf_audio_and_video_attachments() {
+    let media = std::path::PathBuf::from(std::env::var("AGY_E2E_MEDIA").expect("AGY_E2E_MEDIA"));
+    let cwd = workdir("attachments");
+    let host = AcpClientHost::spawn(launch(&cwd, true), options(None)).expect("起動");
+    let mut events = host.subscribe();
+    let capabilities = host.prompt_capabilities().await.expect("会話の確定");
+    println!("{capabilities:?}");
+    let attachments = [
+        ("p.pdf", "application/pdf"),
+        ("a.wav", "audio/wav"),
+        ("v.mp4", "video/mp4"),
+    ]
+    .map(|(name, media_type)| PromptAttachment {
+        uri: format!("attachment:///{name}"),
+        media_type: media_type.into(),
+        data: base64(&std::fs::read(media.join(name)).expect(name)),
+    });
+    host.submit_with_attachments(
+        "From the attachments only, without tools: the codeword in the PDF, the secret word spoken \
+         in the audio, and the colors in the video in order. Reply in English on one line.",
+        attachments.to_vec(),
+    )
+    .unwrap();
+    let seen = turn(&mut events).await;
+    let answer = text_of(&seen).to_lowercase();
+    println!("{answer}");
+    for expected in ["flamingo-42", "pineapple", "red", "blue"] {
+        assert!(answer.contains(expected), "{expected}: {seen:?}");
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    bytes
+        .chunks(3)
+        .flat_map(|chunk| {
+            let n = chunk.iter().fold(0u32, |n, byte| n << 8 | u32::from(*byte))
+                << (8 * (3 - chunk.len()));
+            (0..4).map(move |i| {
+                if i <= chunk.len() {
+                    char::from(TABLE[(n >> (18 - 6 * i)) as usize & 63])
+                } else {
+                    '='
+                }
+            })
+        })
+        .collect()
 }
