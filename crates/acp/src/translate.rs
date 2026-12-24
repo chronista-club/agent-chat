@@ -18,6 +18,7 @@
 //! | `tool_call_update` | `ToolCallUpdate`（status=failed → is_error。started 未観測なら ToolCall 補完。`content` は text / diff 両対応） |
 //! | `plan` | `Plan`（{entries: [{content, status}]}） |
 //! | `tool_call` / `tool_call_update` の `invoke_subagent`（agy） | `ToolCall` の直後に `SubagentTask`（running・background）+ `SubagentMessage`（Prompt）。completed の結果から読んだ子の transcript は [`AcpTranslator::take_launches`]、読めなかった起動は [`AcpTranslator::take_pending_launches`]（追うのは host、[`crate::subagent`]） |
+//! | `tool_call` / `tool_call_update` の `run_workflow`（agy） | 開始の `ToolCall` の直後に `SubagentTask`（running、`subagent_type` = `workflow`）、終わりの `ToolCallUpdate` の直後に completed / failed。子ごとの追従はしない（[`crate::subagent`]） |
 //! | その他（usage_update / session_info_update / available_commands_update / x.ai 拡張等） | 無視（メタ情報は host 側で処理、知らない通知は読み飛ばす） |
 
 use std::collections::{HashMap, HashSet};
@@ -146,6 +147,8 @@ pub struct AcpTranslator {
     /// `invoke_subagent`（agy の子の起動）と分かった toolCallId と、その子の名前・種別。終わりの
     /// update が name / title / input を運ばなくても、結果から子の transcript を読めるように控える。
     subagent_tools: HashMap<String, (Option<String>, Option<String>)>,
+    /// 走っている `run_workflow`（agy）の toolCallId と表示名。終わりの update で task を閉じる。
+    workflow_tools: HashMap<String, Option<String>>,
     /// 結果から読めた子の起動（[`Self::take_launches`] で host が受け取る）。
     launches: Vec<SubagentLaunch>,
     /// 結果から読めなかった子の起動（[`Self::take_pending_launches`]）。agy 1.5.20 の実機は
@@ -215,7 +218,24 @@ impl AcpTranslator {
             out.extend(subagent::launch_events(id, update, status));
             self.subagent_tools
                 .insert(id.to_string(), subagent::launch_identity(update));
+        } else if subagent::is_run_workflow(update) {
+            let description = subagent::workflow_description(update);
+            if !is_terminal(status) {
+                out.push(subagent::workflow_event(id, description.clone(), "running"));
+            }
+            self.workflow_tools.insert(id.to_string(), description);
         }
+    }
+
+    /// 終わった tool が `run_workflow` なら、その task を閉じる event。
+    fn note_workflow_end(&mut self, id: &str, status: &str) -> Option<ConversationEvent> {
+        let description = self.workflow_tools.remove(id)?;
+        let status = if status == "completed" {
+            "completed"
+        } else {
+            "failed"
+        };
+        Some(subagent::workflow_event(id, description, status))
     }
 
     /// 終わった tool が `invoke_subagent` なら、結果の本文から子の起動を読んで控える。読めなければ
@@ -364,6 +384,7 @@ impl AcpTranslator {
                     let result = tool_result(update, &id, status);
                     self.note_subagent_result(&id, status, &result);
                     out.push(result);
+                    out.extend(self.note_workflow_end(&id, status));
                 } else {
                     self.started_tools.insert(id);
                 }
@@ -397,6 +418,7 @@ impl AcpTranslator {
                     let result = tool_result(update, id, status);
                     self.note_subagent_result(id, status, &result);
                     out.push(result);
+                    out.extend(self.note_workflow_end(id, status));
                 }
                 out
             }
@@ -870,5 +892,54 @@ mod tests {
             "status": "in_progress", "rawInput": input}));
         tr.ingest(&serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "f1", "status": "failed"}));
         assert!(tr.take_pending_launches().is_empty());
+    }
+
+    /// `run_workflow`（agy 1.6.4 の実測 wire、2026-12-24）: tool の開始〜終了を 1 つの task にする。
+    /// 子の会話は ACP に出ないので、子ごとの追従（launches / pending）は作らない。
+    #[test]
+    fn run_workflow_is_one_task_from_start_to_end() {
+        let mut tr = AcpTranslator::new();
+        let update = |kind: &str, status: &str| {
+            serde_json::json!({"sessionUpdate": kind, "toolCallId": "call_w", "name": "run_workflow",
+                "title": "Run run_workflow", "kind": "other", "status": status,
+                "rawInput": {"Description": "probe", "Script": "phase(\"probe\")", "WaitMsBeforeAsync": 10000}})
+        };
+        let task = |ev: &ConversationEvent| match ev {
+            ConversationEvent::SubagentTask {
+                parent_tool_use_id,
+                status,
+                description,
+                subagent_type,
+                backgrounded,
+                ..
+            } => Some((
+                parent_tool_use_id.clone(),
+                status.clone(),
+                description.clone().unwrap_or_default(),
+                subagent_type.clone().unwrap_or_default(),
+                *backgrounded,
+            )),
+            _ => None,
+        };
+        let expected = |status: &str| {
+            Some((
+                "call_w".to_string(),
+                status.to_string(),
+                "probe".to_string(),
+                "workflow".to_string(),
+                Some(false),
+            ))
+        };
+        let ev = tr.ingest(&update("tool_call", "in_progress"));
+        assert!(matches!(&ev[0], ConversationEvent::ToolCall { .. }));
+        assert_eq!(task(&ev[1]), expected("running"));
+        let ev = tr.ingest(&update("tool_call_update", "completed"));
+        assert!(matches!(&ev[0], ConversationEvent::ToolCallUpdate { .. }));
+        assert_eq!(task(&ev[1]), expected("completed"));
+        assert!(tr.take_launches().is_empty() && tr.take_pending_launches().is_empty());
+
+        // 結果まで入った 1 件（load の流れ）と失敗
+        let ev = tr.ingest(&update("tool_call", "failed"));
+        assert_eq!(ev.last().and_then(task), expected("failed"));
     }
 }

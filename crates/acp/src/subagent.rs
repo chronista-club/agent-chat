@@ -24,6 +24,12 @@
 //!   ただし `tool_calls` の無い応答は「background の command を待っている」途中にも出る
 //!   （子 `039c446e` の step 49）ので、それだけでは完了にしない。親に次の動きがあり、かつ
 //!   子がその応答のまま [`TranscriptTail::quiet`] 以上止まっている時にだけ完了とみなす
+//! - 閉じた子にも、親は `send_message`（`Recipient` = 子の会話 id）で続きを頼める（2026-12-24 に手元の
+//!   transcript で 180 件）。並びは、親に `Message sent to "<id>"` の結果の行 → 子に親の指示の
+//!   `SYSTEM_MESSAGE` → 子の作業と報告。親の結果の行で同じ task を running に戻し、続きから読む
+//! - `run_workflow`（agy 1.6.4）の子は追わない。子の会話 id は、全部終わった後の結果の行（親の
+//!   transcript）に人が読む log として出るだけで、走っている間は ACP にも transcript にも出ない。
+//!   tool の開始〜終了を 1 つの task にする（[`is_run_workflow`] / [`workflow_event`]）
 //! - transcript の `args` の値は JSON の文字列として二重に包まれている（`"\"purple-haze\""`）
 
 use std::collections::{HashSet, VecDeque};
@@ -46,6 +52,36 @@ pub fn is_invoke_subagent(update: &serde_json::Value) -> bool {
     let title = update.get("title").and_then(|v| v.as_str());
     name == Some("invoke_subagent")
         || matches!(title, Some("Run invoke_subagent" | "invoke_subagent"))
+}
+
+/// `tool_call` / `tool_call_update` の update が `run_workflow` か。
+pub fn is_run_workflow(update: &serde_json::Value) -> bool {
+    let name = update.get("name").and_then(|v| v.as_str());
+    let title = update.get("title").and_then(|v| v.as_str());
+    name == Some("run_workflow") || matches!(title, Some("Run run_workflow" | "run_workflow"))
+}
+
+/// `run_workflow` の表示名（`Description`）。
+pub fn workflow_description(update: &serde_json::Value) -> Option<String> {
+    launch_field(update, "Description")
+}
+
+/// `run_workflow` 1 回を表す task。tool の開始〜終了と一緒に動くので background にしない
+/// （中断で tool の終わりが来なくても、受け手は turn の終わりで閉じられる）。
+pub fn workflow_event(id: &str, description: Option<String>, status: &str) -> ConversationEvent {
+    ConversationEvent::SubagentTask {
+        parent_tool_use_id: id.to_string(),
+        task_id: id.to_string(),
+        status: status.to_string(),
+        description,
+        subagent_type: Some("workflow".to_string()),
+        backgrounded: Some(false),
+        last_tool_name: None,
+        total_tokens: None,
+        tool_uses: None,
+        duration_ms: None,
+        summary: None,
+    }
 }
 
 /// transcript の `args` の値は JSON の文字列で包まれていることがある（`"\"x\""`）。包みを剥がす。
@@ -243,6 +279,42 @@ fn strip_result_boilerplate(s: &str) -> String {
     }
 }
 
+/// `send_message` の結果（`Message sent to "<id>".`）の宛先。本文の途中にある同じ文は拾わない。
+fn sent_recipient(content: &str) -> Option<String> {
+    let body = strip_result_boilerplate(content);
+    let rest = body.trim_start().strip_prefix("Message sent to \"")?;
+    let (id, _) = rest.split_once('"')?;
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// `SYSTEM_MESSAGE` の本文から、配送（`[Message] timestamp=… sender=<id> priority=… content=…`）の
+/// （送り手, 本文）を並び順に取り出す。
+///
+/// 送り手は見出し行の `content=` より前だけを見る（本文や hook の注入文に `sender=` があっても拾わない）。
+fn deliveries(content: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut open = false;
+    for line in content.lines() {
+        if let Some(head) = line.trim_start().strip_prefix("[Message]") {
+            let (head, text) = head.split_once(" content=").unwrap_or((head, ""));
+            let sender = head
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("sender="))
+                .filter(|s| !s.is_empty());
+            open = sender.is_some();
+            if let Some(sender) = sender {
+                out.push((sender.to_string(), text.to_string()));
+            }
+        } else if line.trim() == "</SYSTEM_MESSAGE>" {
+            open = false;
+        } else if open && let Some((_, text)) = out.last_mut() {
+            text.push('\n');
+            text.push_str(line);
+        }
+    }
+    out
+}
+
 fn truncate_chars(s: &str, max: usize) -> String {
     let total = s.chars().count();
     if total <= max {
@@ -320,9 +392,14 @@ pub struct TranscriptTail {
     /// 子の会話 id（親の transcript の `sender=` と突き合わせる）。
     conversation_id: String,
     lines: LineReader,
+    /// 読んだがまだ event にしていない行。閉じた所より後ろの行は、再開した時に続きから出す。
+    backlog: VecDeque<Vec<u8>>,
     description: Option<String>,
     subagent_type: Option<String>,
+    /// 今の追従を始めた時刻（再開したら、その時刻）。
     started: Instant,
+    /// 前回までに動いていた長さ（閉じていた間は数えない）。
+    active_before: Duration,
     /// 最後に新しい行を読んだ時刻（無ければ開始の時刻）。
     last_line_at: Instant,
     /// 最後に読んだ step が「tool_calls の無い PLANNER_RESPONSE」か。
@@ -341,9 +418,17 @@ pub struct TranscriptTail {
     /// 最後に出した `SubagentTask` の中身（変化が無ければ出さない）。
     last_reported: Option<(u64, Option<u64>, Option<String>)>,
     done: bool,
+    /// 子が最初の応答を書いた（それより前に届く指示は起動の prompt で、`received` に数えない）。
+    responded: bool,
+    /// 親が `send_message` した数と、子に届いた数。届いていない指示がある間は、子はこれから動くので、
+    /// 止まって見えても閉じない（[`Self::awaiting_message`]）。
+    sent: u64,
+    received: u64,
+    /// 最後に `send_message` された時刻。
+    sent_at: Instant,
     /// 親に動きがあった時、子の「tool_calls の無い応答」をどれだけ待って完了とみなすか。
     pub quiet: Duration,
-    /// transcript が現れるのを待つ上限。
+    /// transcript が現れるのを待つ上限。止まっている子に送った指示が届くのを待つ上限も同じ。
     pub appear_timeout: Duration,
 }
 
@@ -354,9 +439,11 @@ impl TranscriptTail {
             parent_tool_use_id: launch.parent_tool_use_id.clone(),
             conversation_id: launch.conversation_id.clone(),
             lines: LineReader::new(launch.transcript.clone()),
+            backlog: VecDeque::new(),
             description: launch.description.clone(),
             subagent_type: launch.subagent_type.clone(),
             started: now,
+            active_before: Duration::ZERO,
             last_line_at: now,
             idle_final: false,
             parent_moved: false,
@@ -368,6 +455,10 @@ impl TranscriptTail {
             summary_from_send: false,
             last_reported: None,
             done: false,
+            responded: false,
+            sent: 0,
+            received: 0,
+            sent_at: now,
             quiet: DEFAULT_QUIET,
             appear_timeout: DEFAULT_APPEAR_TIMEOUT,
         }
@@ -385,7 +476,33 @@ impl TranscriptTail {
         &self.lines.path
     }
 
-    /// 完了を出し終えた（以降は読まない）。
+    /// 親が送った指示が、まだ子に届いていない。
+    fn awaiting_message(&self) -> bool {
+        self.sent > self.received
+    }
+
+    /// 親がこの子に `send_message` した。閉じていれば同じ task を running に戻し、続きから読む。
+    fn on_message_sent(&mut self) -> Vec<ConversationEvent> {
+        let mut out = self.poll();
+        let now = Instant::now();
+        self.sent += 1;
+        self.sent_at = now;
+        if self.done {
+            self.done = false;
+            self.started = now;
+            self.last_line_at = now;
+            self.idle_final = true;
+            self.parent_moved = false;
+            self.awaiting_send_result = false;
+            self.summary = None;
+            self.summary_from_send = false;
+            self.last_reported = Some(self.report());
+            out.push(self.task_event("running"));
+        }
+        out
+    }
+
+    /// 完了を出し終えた（[`Self::on_message_sent`] で再開するまで読まない）。
     pub fn is_done(&self) -> bool {
         self.done
     }
@@ -415,24 +532,28 @@ impl TranscriptTail {
             self.last_line_at = Instant::now();
             self.parent_moved = false;
         }
-        for line in lines {
-            if self.done {
-                break;
-            }
+        self.backlog.extend(lines);
+        while !self.done
+            && let Some(line) = self.backlog.pop_front()
+        {
             let Ok(step) = serde_json::from_slice::<serde_json::Value>(&line) else {
                 continue;
             };
             self.on_step(&step, &mut out);
         }
-        if !self.done && self.parent_moved && self.idle_final && self.quiet_passed() {
-            out.push(self.complete());
+        if !self.done && self.idle_final {
+            let ended = if self.awaiting_message() {
+                // 送った指示が届かないまま止まっている（子がもう動かない）
+                self.sent_at.max(self.last_line_at).elapsed() >= self.appear_timeout
+            } else {
+                self.parent_moved && self.quiet_passed()
+            };
+            if ended {
+                out.push(self.complete());
+            }
         }
         if !self.done {
-            let report = (
-                self.tool_uses,
-                self.total_tokens,
-                self.last_tool_name.clone(),
-            );
+            let report = self.report();
             if self.last_reported.as_ref() != Some(&report) {
                 self.last_reported = Some(report);
                 out.push(self.task_event("running"));
@@ -448,7 +569,7 @@ impl TranscriptTail {
     /// で閉じる（親の応答が quiet 以内に出し終わると、次の判定の機会が来ないため）。
     pub fn on_parent_activity(&mut self) -> Vec<ConversationEvent> {
         let mut out = self.poll();
-        if self.done || !self.idle_final {
+        if self.done || !self.idle_final || self.awaiting_message() {
             return out;
         }
         if self.quiet_passed() {
@@ -474,7 +595,18 @@ impl TranscriptTail {
 
     fn complete(&mut self) -> ConversationEvent {
         self.done = true;
-        self.task_event("completed")
+        self.received = self.sent;
+        let event = self.task_event("completed");
+        self.active_before += self.started.elapsed();
+        event
+    }
+
+    fn report(&self) -> (u64, Option<u64>, Option<String>) {
+        (
+            self.tool_uses,
+            self.total_tokens,
+            self.last_tool_name.clone(),
+        )
     }
 
     fn task_event(&self, status: &str) -> ConversationEvent {
@@ -491,7 +623,7 @@ impl TranscriptTail {
             last_tool_name: self.last_tool_name.clone(),
             total_tokens: self.total_tokens,
             tool_uses: Some(self.tool_uses),
-            duration_ms: Some(self.started.elapsed().as_millis() as u64),
+            duration_ms: Some((self.active_before + self.started.elapsed()).as_millis() as u64),
             summary: if done { self.summary.clone() } else { None },
         }
     }
@@ -509,6 +641,7 @@ impl TranscriptTail {
         let source = step.get("source").and_then(|v| v.as_str());
         match kind {
             Some("PLANNER_RESPONSE") => {
+                self.responded = true;
                 let tokens = ["input_tokens", "cache_read_tokens", "output_tokens"]
                     .iter()
                     .filter_map(|k| step.get(*k).and_then(|v| v.as_u64()))
@@ -567,12 +700,37 @@ impl TranscriptTail {
                         ));
                     }
                     if finished_send {
-                        out.push(self.complete());
+                        self.awaiting_send_result = false;
+                        if self.awaiting_message() {
+                            // 報告と行き違いに親の指示が来ている。子は続けて動くので閉じない
+                            self.idle_final = true;
+                        } else {
+                            out.push(self.complete());
+                        }
                     }
                 }
             }
-            // 子の会話の system message（hook の注入、親からの指示の配送など）は運ばない。
-            // 指示は親の rawInput から Prompt として出している。
+            // 動き始めた後に届いた親の指示（`send_message`）は Prompt として出す。最初の指示は親の
+            // rawInput から出しているので運ばない。子自身の background task の通知（`sender=<子の id>/task-N`）
+            // と hook の注入も運ばない。
+            Some("SYSTEM_MESSAGE") => {
+                self.idle_final = false;
+                if !self.responded {
+                    return;
+                }
+                let content = step.get("content").and_then(|v| v.as_str());
+                for (sender, text) in deliveries(content.unwrap_or_default()) {
+                    if sender.starts_with(&self.conversation_id) {
+                        continue;
+                    }
+                    self.received += 1;
+                    self.summary = None;
+                    self.summary_from_send = false;
+                    if !text.trim().is_empty() {
+                        out.push(self.message(SubagentRole::Prompt, text));
+                    }
+                }
+            }
             _ => {
                 self.idle_final = false;
             }
@@ -644,6 +802,8 @@ pub enum ParentNote {
     },
     /// 子から親へのメッセージの配送（`SYSTEM_MESSAGE` の `sender=<子の会話 id>`）。
     Delivered { sender: String },
+    /// 親から既存の会話への `send_message` が通った（`Message sent to "<会話 id>"`）。
+    Sent { recipient: String },
 }
 
 /// 親の会話の `transcript.jsonl` を読み進める（1 接続 = 1 個）。
@@ -718,8 +878,12 @@ impl ParentTranscript {
             }
             Some("GENERIC") if source == Some("MODEL") => {
                 let identity = self.planned.pop_front().flatten();
-                if let Some(content) = value_text(step.get("content"))
-                    && content.contains("Created the following subagent")
+                let Some(content) = value_text(step.get("content")) else {
+                    return;
+                };
+                if let Some(recipient) = sent_recipient(&content) {
+                    out.push(ParentNote::Sent { recipient });
+                } else if content.contains("Created the following subagent")
                     && let Some(launch) = parse_launch("", &content)
                 {
                     out.push(ParentNote::Launched {
@@ -733,25 +897,11 @@ impl ParentTranscript {
                 let Some(content) = step.get("content").and_then(|v| v.as_str()) else {
                     return;
                 };
-                // 配送の見出し行（`[Message] timestamp=… sender=<id> priority=… content=…`）の
-                // `content=` より前だけを見る（本文や hook の注入文に `sender=` があっても拾わない）
-                for line in content.lines() {
-                    let Some(head) = line.trim_start().strip_prefix("[Message]") else {
-                        continue;
-                    };
-                    let head = head.split(" content=").next().unwrap_or(head);
-                    let Some(sender) = head
-                        .split_whitespace()
-                        .find_map(|field| field.strip_prefix("sender="))
-                    else {
-                        continue;
-                    };
-                    if !sender.is_empty() {
-                        out.push(ParentNote::Delivered {
-                            sender: sender.to_string(),
-                        });
-                    }
-                }
+                out.extend(
+                    deliveries(content)
+                        .into_iter()
+                        .map(|(sender, _)| ParentNote::Delivered { sender }),
+                );
             }
             _ => {}
         }
@@ -803,10 +953,14 @@ struct Unclaimed {
 ///   過ぎても結べなければ failed で閉じる
 /// - 親の transcript に子からの配送（`sender=`）が現れたら、その子を読み切って閉じる
 ///
+/// - 閉じた子に親が `send_message` したら（`Message sent to "<id>"`）、同じ task を running に戻して続きを追う
+///
 /// どの子も、完了・期限・[`Self::finish`] のどれかで必ず閉じる（running のまま残さない）。
 #[derive(Debug)]
 pub struct SubagentFollower {
     tails: Vec<TranscriptTail>,
+    /// 閉じた子。親が `send_message` で続きを頼んだら [`Self::tails`] に戻す。
+    closed: Vec<TranscriptTail>,
     /// 解決待ちと墓標（呼び出しの順）。
     pending: Vec<Pending>,
     /// 呼び出しより先に読んだ起動の行（読んだ順）。
@@ -823,6 +977,7 @@ impl SubagentFollower {
     pub fn new(parent_transcript: Option<PathBuf>) -> Self {
         Self {
             tails: Vec::new(),
+            closed: Vec::new(),
             pending: Vec::new(),
             unclaimed: Vec::new(),
             parent: parent_transcript.map(ParentTranscript::at_end),
@@ -836,9 +991,13 @@ impl SubagentFollower {
         self.tails.is_empty() && self.pending.iter().all(|p| p.expired)
     }
 
-    /// [`Self::poll`] を呼び続ける要がある（追っている子・解決待ち・墓標・控えた行のどれかがある）。
+    /// [`Self::poll`] を呼び続ける要がある（追っている子・解決待ち・墓標・控えた行・
+    /// 再開されうる閉じた子のどれかがある）。
     pub fn needs_poll(&self) -> bool {
-        !self.tails.is_empty() || !self.pending.is_empty() || !self.unclaimed.is_empty()
+        !self.tails.is_empty()
+            || (self.parent.is_some() && !self.closed.is_empty())
+            || !self.pending.is_empty()
+            || !self.unclaimed.is_empty()
     }
 
     /// 結果から読めた起動。子の transcript を追い始める。
@@ -902,7 +1061,7 @@ impl SubagentFollower {
             .retain(|p| !p.expired || (has_parent && p.since.elapsed() < UNMATCHED_TTL));
         self.unclaimed
             .retain(|u| u.read_at.elapsed() < UNMATCHED_TTL);
-        self.tails.retain(|tail| !tail.is_done());
+        self.retire_done();
         out
     }
 
@@ -913,7 +1072,7 @@ impl SubagentFollower {
         for tail in &mut self.tails {
             out.extend(tail.on_parent_activity());
         }
-        self.tails.retain(|tail| !tail.is_done());
+        self.retire_done();
         out
     }
 
@@ -922,9 +1081,10 @@ impl SubagentFollower {
     pub fn finish(&mut self) -> Vec<ConversationEvent> {
         let mut out = Vec::new();
         self.read_parent(&mut out);
-        for mut tail in self.tails.drain(..) {
+        for tail in &mut self.tails {
             out.extend(tail.finish());
         }
+        self.retire_done();
         for p in self.pending.drain(..) {
             if !p.expired {
                 out.push(p.launch.task_event("completed"));
@@ -932,6 +1092,12 @@ impl SubagentFollower {
         }
         self.unclaimed.clear();
         out
+    }
+
+    /// 閉じた子を追従から外し、再開に備えて控える。
+    fn retire_done(&mut self) {
+        self.closed
+            .extend(self.tails.extract_if(.., |tail| tail.is_done()));
     }
 
     /// 解決した起動の子を追い始める。
@@ -994,9 +1160,24 @@ impl SubagentFollower {
                 }
                 ParentNote::Delivered { sender } => {
                     // 子の報告が親に届いた = 子の turn は終わっている。読み切って閉じる
+                    // （親の指示がまだ届いていないなら、それより前の報告なので閉じない）
                     for tail in &mut self.tails {
                         if tail.conversation_id() == sender && !tail.is_done() {
-                            out.extend(tail.finish());
+                            out.extend(tail.poll());
+                            if !tail.is_done() && !tail.awaiting_message() {
+                                out.extend(tail.finish());
+                            }
+                        }
+                    }
+                }
+                ParentNote::Sent { recipient } => {
+                    self.tails.extend(
+                        self.closed
+                            .extract_if(.., |tail| tail.conversation_id() == recipient),
+                    );
+                    for tail in &mut self.tails {
+                        if tail.conversation_id() == recipient {
+                            out.extend(tail.on_message_sent());
                         }
                     }
                 }
@@ -1709,5 +1890,197 @@ mod tests {
                 sender: "abcd".into()
             }]
         );
+    }
+
+    /// 親が既存の子に `send_message` した結果の行（実測 2026-12-24、親 `1e3f4762` の step 7455）。
+    fn parent_sent(child: &str) -> String {
+        serde_json::json!({"step_index": 20, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+            "content": format!("Created At: x\nCompleted At: y\nMessage sent to \"{child}\".")})
+        .to_string()
+    }
+
+    /// 子に届いた親の指示（実測: 子 `b9c0c2b3` の step 131）。
+    fn child_received(text: &str) -> String {
+        serde_json::json!({"step_index": 53, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "content": format!("The following is a <SYSTEM_MESSAGE> …\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=1e3f priority=MESSAGE_PRIORITY_HIGH content={text}\n</SYSTEM_MESSAGE>")})
+        .to_string()
+    }
+
+    /// 子の締めの 1 行（報告の `send_message` の後に書かれる。子 `b9c0c2b3` の step 130）。
+    const WRAP_UP: &str = r#"{"step_index": 53, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "報告しました"}"#;
+
+    fn statuses(events: &[ConversationEvent]) -> Vec<&str> {
+        events.iter().filter_map(task_status).collect()
+    }
+
+    /// 1 回目の報告で閉じた子を持つ follower。
+    fn follower_with_closed_child(tag: &str) -> (SubagentFollower, PathBuf, PathBuf) {
+        let parent = temp_transcript(tag);
+        let child = parent.with_file_name("child.jsonl");
+        let mut follower = SubagentFollower::new(Some(parent.clone()));
+        follower.follow(&SubagentLaunch {
+            parent_tool_use_id: "call_1".into(),
+            conversation_id: "b9c0".into(),
+            transcript: child.clone(),
+            description: Some("Reviewer".into()),
+            subagent_type: Some("research".into()),
+        });
+        append(
+            &child,
+            &format!("{PLAN_TOOLS}\n{SEND}\n{SENT}\n{WRAP_UP}\n"),
+        );
+        assert_eq!(statuses(&follower.poll()).last(), Some(&"completed"));
+        assert!(follower.is_idle());
+        (follower, parent, child)
+    }
+
+    /// 閉じた子に親が `send_message` したら、同じ task を running に戻して続きから読み、次の報告で閉じる。
+    #[test]
+    fn follower_resumes_closed_child_on_parent_send_message() {
+        let (mut follower, parent, child) = follower_with_closed_child("resume");
+        assert!(follower.needs_poll(), "再開を拾うため親を読み続ける");
+        assert!(follower.poll().is_empty(), "閉じた子は何も出さない");
+
+        append(&parent, &format!("{}\n", parent_sent("b9c0")));
+        let ev = follower.poll();
+        assert!(
+            matches!(&ev[0], ConversationEvent::SubagentTask { parent_tool_use_id, status, summary: None,
+                description: Some(d), subagent_type: Some(t), backgrounded: Some(true), .. }
+            if parent_tool_use_id == "call_1" && status == "running" && d == "Reviewer" && t == "research"),
+            "{ev:?}"
+        );
+        assert!(
+            ev.iter().any(|e| matches!(e, ConversationEvent::SubagentMessage { role: SubagentRole::Text, text, .. } if text == "報告しました")),
+            "閉じた時に読み残した行も落とさない: {ev:?}"
+        );
+        assert!(!follower.is_idle());
+
+        append(
+            &child,
+            &format!("{}\n{PLAN_TOOLS}\n", child_received("直した。もう一度見て")),
+        );
+        let ev = follower.poll();
+        assert!(
+            ev.iter().any(|e| matches!(e, ConversationEvent::SubagentMessage { role: SubagentRole::Prompt, text, .. } if text == "直した。もう一度見て")),
+            "{ev:?}"
+        );
+        assert!(
+            matches!(ev.last(), Some(ConversationEvent::SubagentTask { status, tool_uses: Some(5), .. }) if status == "running"),
+            "tool の回数は 1 回目から続ける: {ev:?}"
+        );
+
+        append(
+            &child,
+            &format!("{}\n{SENT}\n", SEND.replace("本文", "2 回目")),
+        );
+        let ev = follower.poll();
+        assert!(
+            matches!(ev.last(), Some(ConversationEvent::SubagentTask { status, summary: Some(s), .. })
+                if status == "completed" && s.contains("2 回目")),
+            "{ev:?}"
+        );
+        assert!(follower.is_idle());
+
+        // 何度でも再開できる
+        append(&parent, &format!("{}\n", parent_sent("b9c0")));
+        assert_eq!(statuses(&follower.poll()), vec!["running"]);
+    }
+
+    /// 再開してから指示が子に届くまでは、1 回目の締めの行・1 回目の報告の配送・親の動きで閉じない。
+    #[test]
+    fn resumed_child_is_not_closed_before_it_receives_the_message() {
+        let (mut follower, parent, child) = follower_with_closed_child("resume-early");
+        append(
+            &parent,
+            &format!("{}\n{}\n", parent_sent("b9c0"), parent_delivered("b9c0")),
+        );
+        assert_eq!(statuses(&follower.poll()), vec!["running"]);
+        for tail in &mut follower.tails {
+            tail.quiet = Duration::ZERO;
+        }
+        assert!(statuses(&follower.on_parent_activity()).is_empty());
+        assert!(!follower.is_idle());
+
+        // 届いた後は従来どおり閉じる
+        append(&child, &format!("{}\n{WAITING}\n", child_received("続き")));
+        assert_eq!(
+            statuses(&follower.on_parent_activity()).last(),
+            Some(&"completed")
+        );
+    }
+
+    /// 送ったのに子が動かなければ、期限で閉じる（Dock に幽霊を残さない）。
+    #[test]
+    fn resumed_child_that_never_moves_is_closed() {
+        let (mut follower, parent, _child) = follower_with_closed_child("resume-ghost");
+        append(&parent, &format!("{}\n", parent_sent("b9c0")));
+        follower.poll();
+        for tail in &mut follower.tails {
+            tail.appear_timeout = Duration::ZERO;
+        }
+        assert_eq!(statuses(&follower.poll()), vec!["completed"]);
+        assert!(follower.is_idle());
+    }
+
+    /// 走っている子への `send_message` は起動し直さない。応答を終えて止まっている子なら、
+    /// 指示が届くまで閉じる判定だけを止める。知らない相手・途中の文は無視する。
+    #[test]
+    fn send_message_to_open_or_unknown_child() {
+        let parent = temp_transcript("resume-open");
+        let child = parent.with_file_name("child.jsonl");
+        let mut follower = SubagentFollower::new(Some(parent.clone()));
+        follower.follow(&SubagentLaunch {
+            parent_tool_use_id: "call_1".into(),
+            conversation_id: "b9c0".into(),
+            transcript: child.clone(),
+            description: None,
+            subagent_type: None,
+        });
+        append(&child, &format!("{WAITING}\n"));
+        follower.poll();
+        for tail in &mut follower.tails {
+            tail.quiet = Duration::ZERO;
+        }
+        let quoted = serde_json::json!({"source": "MODEL", "type": "GENERIC", "status": "DONE",
+            "content": "Command output:\nMessage sent to \"b9c0\"."});
+        append(
+            &parent,
+            &format!(
+                "{}\n{quoted}\n{}\n",
+                parent_sent("other"),
+                parent_sent("b9c0")
+            ),
+        );
+        assert!(statuses(&follower.on_parent_activity()).is_empty());
+        assert_eq!(follower.tails.len(), 1);
+        append(&child, &format!("{}\n{WAITING}\n", child_received("続き")));
+        assert_eq!(
+            statuses(&follower.on_parent_activity()).last(),
+            Some(&"completed")
+        );
+    }
+
+    /// 子に指示が届いた行を、親の「送った」行より先に読んでも、届いた指示として数える（次の報告で閉じる）。
+    #[test]
+    fn message_received_before_the_parent_line_is_counted() {
+        let parent = temp_transcript("resume-order");
+        let child = parent.with_file_name("child.jsonl");
+        let mut follower = SubagentFollower::new(Some(parent.clone()));
+        follower.follow(&SubagentLaunch {
+            parent_tool_use_id: "call_1".into(),
+            conversation_id: "b9c0".into(),
+            transcript: child.clone(),
+            description: None,
+            subagent_type: None,
+        });
+        append(
+            &child,
+            &format!("{PLAN_TOOLS}\n{}\n", child_received("追加")),
+        );
+        follower.poll();
+        append(&parent, &format!("{}\n", parent_sent("b9c0")));
+        follower.poll();
+        append(&child, &format!("{SEND}\n{SENT}\n"));
+        assert_eq!(statuses(&follower.poll()).last(), Some(&"completed"));
     }
 }
