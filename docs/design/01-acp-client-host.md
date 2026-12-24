@@ -450,7 +450,7 @@ model は呼ばずに測った。「prompt に載る」は、隔離した `HOME`
 
 - engine が名乗っていない種類が 1 つでもあれば、発話ごと断る。送れる分だけを送ると、利用者には全部届いたように見える
 - 能力は `initialize` の応答で分かる。`submit` 系は待たない契約なので、待つ口を `prompt_capabilities()` に分けた。
-  分かる前の `submit_with_attachments` は断る
+  分かる前の `submit_with_attachments` は断る。送る前に自分で確かめる呼び手は `PromptCapabilities::supports(media_type)` を使う
 - 今までの `submit(text, images)` は能力を見ない（変えていない）
 - **大きさの上限と MIME の一覧は、この crate では見ない**。ACP に宣言の口が無く、engine ごとに違う
 

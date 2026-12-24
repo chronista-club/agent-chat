@@ -30,6 +30,34 @@ impl From<&agent_client_protocol::v1::schema::PromptCapabilities> for PromptCapa
     }
 }
 
+impl PromptCapabilities {
+    /// この MIME の添付を載せる block を、agent が受け付けるか。
+    pub fn supports(self, media_type: &str) -> bool {
+        match BlockKind::of(media_type) {
+            BlockKind::Image => self.image,
+            BlockKind::Audio => self.audio,
+            BlockKind::Resource => self.embedded_context,
+        }
+    }
+}
+
+/// 添付を載せる block の種類。
+enum BlockKind {
+    Image,
+    Audio,
+    Resource,
+}
+
+impl BlockKind {
+    fn of(media_type: &str) -> Self {
+        match media_type.split_once('/') {
+            Some(("image", _)) => Self::Image,
+            Some(("audio", _)) => Self::Audio,
+            _ => Self::Resource,
+        }
+    }
+}
+
 /// prompt に並べる添付（base64）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptAttachment {
@@ -50,31 +78,19 @@ impl PromptAttachment {
             media_type,
             data,
         } = self;
-        let (supported, block) = if media_type.starts_with("image/") {
-            (
-                capabilities.image,
-                ContentBlock::Image(ImageContent::new(data, media_type.clone())),
-            )
-        } else if media_type.starts_with("audio/") {
-            (
-                capabilities.audio,
-                ContentBlock::Audio(AudioContent::new(data, media_type.clone())),
-            )
-        } else {
-            let blob = BlobResourceContents::new(data, uri).mime_type(media_type.clone());
-            (
-                capabilities.embedded_context,
-                ContentBlock::Resource(EmbeddedResource::new(
-                    EmbeddedResourceResource::BlobResourceContents(blob),
-                )),
-            )
-        };
-        if supported {
-            Ok(block)
-        } else {
-            Err(format!(
+        if !capabilities.supports(&media_type) {
+            return Err(format!(
                 "この engine は {media_type} の添付に対応していません"
-            ))
+            ));
         }
+        Ok(match BlockKind::of(&media_type) {
+            BlockKind::Image => ContentBlock::Image(ImageContent::new(data, media_type)),
+            BlockKind::Audio => ContentBlock::Audio(AudioContent::new(data, media_type)),
+            BlockKind::Resource => ContentBlock::Resource(EmbeddedResource::new(
+                EmbeddedResourceResource::BlobResourceContents(
+                    BlobResourceContents::new(data, uri).mime_type(media_type),
+                ),
+            )),
+        })
     }
 }
