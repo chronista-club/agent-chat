@@ -329,14 +329,40 @@ pub struct HistorySnapshot {
 | `tool_call` / `tool_call_update` の `invoke_subagent`（agy） | `ToolCall` の直後に `SubagentTask`（running・background）と `SubagentMessage`（Prompt）。completed の結果から子の transcript を読み、host が追う（下の「agy の子」） |
 | `plan` | `Plan` |
 | `available_commands_update` | `SessionInit` を出し直す。turn 中は終わりまで保留（VP design 88 §6.3） |
-| `usage_update` | 状態に持ち、`TurnCompleted` に載せる |
+| `usage_update` | 状態に持ち、`TurnCompleted` に載せる。`HostOptions::live_usage` なら `ContextUsage` も出す（下の「使用量の途中経過」） |
 | `config_option_update` / `current_mode_update` | 状態に持つ（設定面の view） |
 | `user_message_chunk` | load の流れ: `UserMessage`。会話中: host が出した prompt の turn の中なら出さない、そうでなければ `UserMessage` |
-| `session_info_update` | 無視（title は未対応） |
+| `session_info_update` | event にはしない。空でない title が変わった時だけ `HostOptions::on_session_title` に渡す（下の「会話の題と tier」） |
 | `notice` / `compaction_*` | 無視。client capability を宣言しないので来ない（agent は宣言した client にだけ送る） |
 | 知らない種類 | log を出して無視 |
 
 prompt の応答は `TurnCompleted` にする（context の使用量を載せる）。エラーなら `Error` を出してから `TurnCompleted`。
+
+#### 使用量の途中経過（`ContextUsage`、2026-12-24）
+
+`TurnCompleted` だけに載せると、load の直後と、長い turn の間はゲージが動かない。`HostOptions::live_usage`
+を true にした consumer にだけ、`ContextUsage { context_tokens, context_window, turn_usage? }` を出す。
+既定は false で、出る event の列は変わらない。
+
+- `usage_update` のたびに、前と値が違う時だけ出す
+- load の間（確定の前）は出さずに覚え、`SessionInit` の直後に最新の 1 件だけ出す。応答の後に届いた分
+  （agy の実測はこちら）は、普通の途中経過として 1 件出る
+- `turn_usage` は `usage_update` の `_meta.antigravity.turnUsage`（`inputTokens` / `outputTokens` /
+  `thoughtTokens` / `cachedReadTokens`）。内訳の無い通知は同じ turn の内訳を消さない。
+  次の turn を始める時に消し、消えたことをその場で 1 件出す（その turn が使用量を報告するとは限らない）
+- 控え（`HistorySnapshot`）には入れない。開き直しでは `AcpClientHost::context_usage()` を読む
+
+キー名は agy 1.6.4 の binary の struct tag（`AntigravityUsageUpdateMeta`）から取った。model を呼ばない測定
+では内訳は届かず、**実際の turn の通知では未確認**（値が turn の累計か、前の通知からの差分かも未確認）。
+`PromptResponse` 側の `usage` は読まない（ACP の schema では会話全体の累計で、turn の内訳ではない）。
+
+#### 会話の題と tier（2026-12-24）
+
+- `on_session_title`: 前に渡した題と違う時だけ呼ぶ（opencode は 1 turn に 20 件ほど流す）。load の間の分は、
+  確定の時に最新の 1 件だけ。利用者が付けた名前を守るかどうかは consumer が決める
+- `on_session_meta`: `session/new` / `session/load` の応答の `_meta` をそのまま渡す。agy 1.6.4 の実測では
+  `{"antigravity": {"tier": {"id": "g1-ultra-tier", "name": "Google AI Ultra", "upgradeUri": ""}}}`。
+  `initialize` の `_meta.antigravity.tier` は `true`（能力の宣言）で、名前は入らない
 
 ## Implementation
 

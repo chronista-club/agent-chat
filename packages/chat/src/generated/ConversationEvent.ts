@@ -9,6 +9,7 @@ import type { PlanEntry } from "./PlanEntry";
 import type { QuestionSpec } from "./QuestionSpec";
 import type { Request } from "./Request";
 import type { SubagentRole } from "./SubagentRole";
+import type { TurnUsage } from "./TurnUsage";
 
 /**
  * GUI へ配信する構造化イベント（1 engine turn = 複数 ConversationEvent の列）。
@@ -68,7 +69,7 @@ context_tokens?: number,
 /**
  * モデルの context window 総量（ゲージの分母）。
  */
-context_window?: number, } | { "kind": "now_line", text: string, } | { "kind": "error", message: string, } | { "kind": "engine_exited", message: string, } | { "kind": "question", 
+context_window?: number, } | { "kind": "context_usage", context_tokens: number, context_window: number, turn_usage?: TurnUsage, } | { "kind": "now_line", text: string, } | { "kind": "error", message: string, } | { "kind": "engine_exited", message: string, } | { "kind": "question", 
 /**
  * `control_response` の request_id マッチング用（回答時に GUI から戻す）。
  */

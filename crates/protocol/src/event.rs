@@ -257,6 +257,22 @@ pub enum ConversationEvent {
         context_window: Option<u64>,
     },
 
+    /// context の使用量の途中経過。turn の終わりを待たずにゲージを動かす。
+    ///
+    /// 値は [`Self::TurnCompleted`] の context_* と同じ意味で、**最新の値で置き換える**状態の通知
+    /// （会話の中身ではない）。`turn_usage` が無ければ内訳は不明で、前の内訳を残さない。
+    /// 凍結語彙への additive variant。host は opt-in の時だけ出す（`agent-chat-acp` の
+    /// `HostOptions::live_usage`）。
+    ContextUsage {
+        #[cfg_attr(feature = "typescript", ts(type = "number"))]
+        context_tokens: u64,
+        #[cfg_attr(feature = "typescript", ts(type = "number"))]
+        context_window: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        turn_usage: Option<TurnUsage>,
+    },
+
     /// session の「今なにを」自己申告（doc 51 §1 A3b — now-line のメイン供給）。
     ///
     /// 発生源は engine の出力翻訳ではなく **AI 自身の `vp now` CLI**（daemon の `session_now`
@@ -334,6 +350,24 @@ pub enum ConversationEvent {
         request_id: String,
         error: Option<String>,
     },
+}
+
+/// 今の turn の token の内訳。engine が報告した項目だけを持つ。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(TS))]
+pub struct TurnUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional, type = "number"))]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional, type = "number"))]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional, type = "number"))]
+    pub thought_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional, type = "number"))]
+    pub cached_read_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

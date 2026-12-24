@@ -13,7 +13,7 @@ use agent_chat_acp::{
     AcpClientHost, Connector, HistoryLimits, HostError, HostOptions, LoadFallback,
     PermissionDecision, PromptImage,
 };
-use agent_chat_protocol::ConversationEvent as E;
+use agent_chat_protocol::{ConversationEvent as E, TurnUsage};
 use agent_client_protocol::{Channel, RawJsonRpcMessage, RawJsonRpcParams, TransportFrame};
 use futures::StreamExt as _;
 use serde_json::{Value, json};
@@ -58,6 +58,8 @@ struct Script {
     after_load: Vec<Value>,
     after_new: Vec<Value>,
     init_meta: Value,
+    /// new / load の応答に付ける `_meta`。
+    session_meta: Value,
     new_commands: Option<Value>,
     load_error: bool,
     /// `session/set_config_option` に答えない。
@@ -120,7 +122,7 @@ async fn fake_agent(mut peer: Channel, mut script: Script, log: Log) {
                             RawJsonRpcMessage::response(
                                 request.id.clone(),
                                 Ok(
-                                    json!({"sessionId": session, "configOptions": script.config, "availableCommands":script.new_commands}),
+                                    json!({"sessionId": session, "configOptions": script.config, "availableCommands":script.new_commands, "_meta": script.session_meta}),
                                 ),
                             ),
                         );
@@ -142,7 +144,9 @@ async fn fake_agent(mut peer: Channel, mut script: Script, log: Log) {
                                 &peer,
                                 RawJsonRpcMessage::response(
                                     request.id.clone(),
-                                    Ok(json!({"configOptions": script.config})),
+                                    Ok(
+                                        json!({"configOptions": script.config, "_meta": script.session_meta}),
+                                    ),
                                 ),
                             );
                             for u in &script.after_load {
@@ -3289,4 +3293,194 @@ async fn unresolved_invoke_subagent_is_closed_after_timeout() {
             if parent_tool_use_id == "call_t" && d == "Payload Check"),
         "{events:?}"
     );
+}
+
+fn usage(used: u64, size: u64) -> Value {
+    json!({"sessionUpdate": "usage_update", "used": used, "size": size})
+}
+fn title(title: &str) -> Value {
+    json!({"sessionUpdate": "session_info_update", "title": title})
+}
+fn context(tokens: u64, window: u64, turn_usage: Option<TurnUsage>) -> E {
+    E::ContextUsage {
+        context_tokens: tokens,
+        context_window: window,
+        turn_usage,
+    }
+}
+fn context_events(events: &[E]) -> Vec<E> {
+    events
+        .iter()
+        .filter(|e| matches!(e, E::ContextUsage { .. }))
+        .cloned()
+        .collect()
+}
+
+/// 使用量は turn の終わりを待たずに出す。同じ値の繰り返しは出さない。
+#[tokio::test]
+async fn live_usage_streams_context_during_the_turn() {
+    let with_breakdown = json!({"sessionUpdate": "usage_update", "used": 300, "size": 1000,
+        "_meta": {"antigravity": {"turnUsage": {"inputTokens": 200, "outputTokens": 40,
+            "thoughtTokens": 30, "cachedReadTokens": 150, "totalTokens": 270}}}});
+    let turns = [
+        Turn {
+            updates: vec![
+                usage(100, 1000),
+                agent_text("a"),
+                usage(100, 1000),
+                with_breakdown,
+                usage(320, 1000),
+            ],
+            ..Turn::default()
+        },
+        // 使用量を 1 度も報告しない turn。
+        Turn {
+            updates: vec![agent_text("b")],
+            ..Turn::default()
+        },
+    ];
+    let mut f = start(
+        vec![Script {
+            turns: turns.into(),
+            ..Script::default()
+        }],
+        HostOptions {
+            live_usage: true,
+            ..HostOptions::default()
+        },
+    );
+    let breakdown = Some(TurnUsage {
+        input_tokens: Some(200),
+        output_tokens: Some(40),
+        thought_tokens: Some(30),
+        cached_read_tokens: Some(150),
+    });
+    f.host.submit("1", &[]).unwrap();
+    let events = f.until_turn_end().await;
+    assert_eq!(
+        context_events(&events),
+        [
+            context(100, 1000, None),
+            context(300, 1000, breakdown.clone()),
+            // 内訳の無い通知は、その turn の内訳を消さない。
+            context(320, 1000, breakdown.clone()),
+        ],
+        "{events:?}"
+    );
+    assert_eq!(
+        f.host.context_usage(),
+        Some(context(320, 1000, breakdown)),
+        "開き直しで配り直せる"
+    );
+
+    f.host.submit("2", &[]).unwrap();
+    let events = f.until_turn_end().await;
+    assert_eq!(
+        context_events(&events),
+        [context(320, 1000, None)],
+        "前の turn の内訳を持ち越さない"
+    );
+    assert_eq!(f.host.context_usage(), Some(context(320, 1000, None)));
+}
+
+/// 過去の会話の再生の間は出さず、最新の 1 件だけを出す。応答の後に届く分（agy の実測）も届く。
+#[tokio::test]
+async fn load_reports_only_the_latest_usage_and_title() {
+    let titles = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&titles);
+    let mut replay: Vec<Value> = (1..=50).map(|n| usage(n, 1000)).collect();
+    replay.extend([
+        title("古い題"),
+        title("題"),
+        user_text("q"),
+        agent_text("a"),
+    ]);
+    let script = Script {
+        replay,
+        turns: [Turn {
+            updates: vec![usage(60, 1000), title("題"), title("  "), title("新しい題")],
+            ..Turn::default()
+        }]
+        .into(),
+        ..Script::default()
+    };
+    let mut f = start(
+        vec![script],
+        HostOptions {
+            live_usage: true,
+            on_session_title: Arc::new(move |t| seen.lock().unwrap().push(t.to_string())),
+            ..resume("s-1")
+        },
+    );
+    f.host.history().await.unwrap();
+    assert_eq!(*titles.lock().unwrap(), ["題"], "確定の時に最新の 1 件だけ");
+    f.host.submit("続き", &[]).unwrap();
+    let events = f.until_turn_end().await;
+    assert_eq!(
+        context_events(&events),
+        [context(50, 1000, None), context(60, 1000, None)],
+        "{events:?}"
+    );
+    assert_eq!(
+        *titles.lock().unwrap(),
+        ["題", "新しい題"],
+        "同じ題と空の題は知らせない"
+    );
+
+    let mut f = start(
+        vec![Script {
+            after_load: vec![usage(5, 10)],
+            ..Script::default()
+        }],
+        HostOptions {
+            live_usage: true,
+            ..resume("s-1")
+        },
+    );
+    let events = f.until(|e| matches!(e, E::ContextUsage { .. })).await;
+    assert_eq!(context_events(&events), [context(5, 10, None)]);
+}
+
+/// 既定では今までの列のまま（新しい event を知らない consumer に流さない）。
+#[tokio::test]
+async fn live_usage_is_off_by_default() {
+    let mut f = start(
+        vec![Script {
+            replay: vec![usage(5, 10)],
+            turns: [Turn {
+                updates: vec![usage(6, 10)],
+                ..Turn::default()
+            }]
+            .into(),
+            ..Script::default()
+        }],
+        resume("s-1"),
+    );
+    f.host.submit("q", &[]).unwrap();
+    let events = f.until_turn_end().await;
+    assert!(context_events(&events).is_empty(), "{events:?}");
+}
+
+/// new / load の応答の `_meta`（agy は契約の tier を載せる）をそのまま渡す。
+#[tokio::test]
+async fn session_meta_is_passed_from_new_and_load() {
+    let meta = json!({"antigravity": {"tier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"}}});
+    for options in [HostOptions::default(), resume("s-1")] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let f = start(
+            vec![Script {
+                session_meta: meta.clone(),
+                ..Script::default()
+            }],
+            HostOptions {
+                on_session_meta: Arc::new(move |m| sink.lock().unwrap().push(m.clone())),
+                ..options
+            },
+        );
+        f.host.history().await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["antigravity"], meta["antigravity"]);
+    }
 }
