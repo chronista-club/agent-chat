@@ -798,7 +798,8 @@ impl AcpClientHost {
     ///
     /// `message_id` は `MessageAnchor` の id で、その応答を含む turn の直後で分岐する。None なら最新の位置。
     /// 新しい会話はこの process から手放す（`session/close`）ので、呼び手は別の host の
-    /// [`HostOptions::resume`] で開く。別の作業 directory へは [`crate::fork_session_at`] を使う。
+    /// [`HostOptions::resume`] で開く。手放すのに失敗しても id を返す: この host は新しい会話の id を
+    /// 持たず、発話を送ることが無いので、書き手は開いた側の 1 つだけになる。別の作業 directory へは [`crate::fork_session_at`] を使う。
     /// turn の最中と、待ちの発話がある間は [`HostError::Busy`]。
     pub async fn fork_session(&self, message_id: Option<&str>) -> Result<String, HostError> {
         let (reply, rx) = oneshot::channel();

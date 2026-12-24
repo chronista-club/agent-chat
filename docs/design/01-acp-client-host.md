@@ -377,6 +377,8 @@ model は呼ばずに測った。「prompt に載る」は、隔離した `HOME`
 | `session/fork { sessionId, cwd, mcpServers }` | `session/new` と同じ形の応答（`sessionId` は新しい id）。履歴は流れない。`cwd` / `mcpServers` を省いても通る |
 | `_meta.jetbrains.air.fork.messageId`（**入れ子**） | その応答を含む turn の直後で分岐する。知らない id は `-32602` |
 | `_meta["jetbrains.air.fork"]`（1 つの key）/ 直下の `messageId` | **エラーにならず無視され、最新の位置で分岐する** |
+| turn の最中の会話を別の process で分岐（`messageId` あり） | 指定した応答の turn の直後で正しく切れる |
+| 〃（`messageId` なし） | 答えの無い最中の発話が、最後に写る |
 | 知らない `sessionId` | `-32002` |
 | 応答の `messageId` | `agent_message_chunk` / `agent_thought_chunk` に `step-<n>`。`session/load` の流れにも同じ id で付く。`user_message_chunk` には付かない |
 | 分岐した会話を `session/close` → 別の process で `session/load` | 開ける |
@@ -402,8 +404,9 @@ model は呼ばずに測った。「prompt に載る」は、隔離した `HOME`
   分岐し、止める
 
 どちらも、新しい会話を `session/close` で手放してから id を返す。呼び手は別の host の `HostOptions::resume` で
-開く（「同じ会話を 2 つの process が同時に持たない」を保つ）。手放すのに失敗しても分岐はできているので、
-log に出して id を返す。
+開く。手放すのに失敗した時は、log に出して id を返す。会話が欠けるのは、他の書き手が進めた後に古い process が
+**発話を送った**時（上の実測）で、分岐に使った process は新しい会話の id を捨てていて発話を送らない。
+書き手は開いた側の 1 つだけなので、失敗にして分岐した会話を行方不明にするより、開けるようにする。
 
 - `sessionCapabilities.fork` を名乗らない engine には送らず `Err`
 - 応答を指定した分岐は、`agentCapabilities._meta.antigravity` を名乗る engine にだけ送る。専用の宣言が無く、
@@ -427,8 +430,8 @@ log に出して id を返す。
 
 #### 確かめていないこと
 
-- turn の最中の会話を別の process で分岐した時、どこまで写るか（host の口は `Busy` で断る。
-  `fork_session_at` の呼び手も避ける）
+- turn の途中で steer した会話で、その前の応答を指定した時、steer の後の応答まで写るか（agy は「turn の
+  直後」で切るので、写る可能性がある）
 - 会話の圧縮（`/compact`）の後に、古い `step-<n>` で分岐できるか
 - agy 以外の engine の `session/fork`
 

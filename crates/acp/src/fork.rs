@@ -68,7 +68,8 @@ impl ForkSupport {
 /// 会話 `session_id` を、`launch.cwd` を作業 directory とする新しい会話に分岐し、その id を返す。
 ///
 /// process を 1 つ起動して分岐だけを行い、終わったら止める。元の会話を別の process が開いていてもよい
-/// （agy で実測）。turn の最中の会話は避ける（どこまで写るかは確かめていない）。
+/// （agy で実測）。`message_id` を渡せば、turn の最中でも位置はずれない。None で turn の最中だと、
+/// 答えの無い発話が最後に写る。
 /// `message_id` は [`agent_chat_protocol::ConversationEvent::MessageAnchor`] の id で、その応答を含む
 /// turn の直後で分岐する。None なら最新の位置。
 pub async fn fork_session_at(
