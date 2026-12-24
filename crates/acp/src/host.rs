@@ -16,7 +16,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_chat_protocol::ConversationEvent;
+use agent_chat_protocol::{ConversationEvent, TurnUsage};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, ImageContent, InitializeRequest, PromptResponse,
@@ -36,7 +36,7 @@ use crate::history::{History, HistoryLimits, HistorySnapshot};
 use crate::permission::{self, PermissionDecision};
 use crate::session_meta::{
     extract_available_commands, extract_current_mode, extract_init_commands, extract_session_meta,
-    extract_usage_update,
+    extract_session_title, extract_turn_usage, extract_usage_update,
 };
 use crate::subagent::SubagentFollower;
 use crate::translate::AcpTranslator;
@@ -80,6 +80,8 @@ pub type PermissionPolicy =
     Arc<dyn Fn(&RequestPermissionRequest) -> PermissionDecision + Send + Sync>;
 pub type SessionCallback = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 pub type StderrCallback = Arc<dyn Fn(&str) + Send + Sync>;
+pub type TitleCallback = Arc<dyn Fn(&str) + Send + Sync>;
+pub type SessionMetaCallback = Arc<dyn Fn(&serde_json::Value) + Send + Sync>;
 
 /// host の注入点。
 #[derive(Clone)]
@@ -107,6 +109,16 @@ pub struct HostOptions {
     /// 置き換える。重い処理をしない。既定は何もしない。[`AcpClientHost::spawn`] で起動した
     /// process にだけ効く（[`AcpClientHost::spawn_with`] では connector の側で渡す）。
     pub on_stderr: StderrCallback,
+    /// engine が付けた会話の題（`session_info_update`）を受け取る。空でない題が**変わった時だけ**呼ぶ。
+    /// load の間に届いた分は、会話の確定の時に最新の 1 件だけ（[`Self::on_session`] の後）。
+    /// 重い処理をしない。既定は何もしない。
+    pub on_session_title: TitleCallback,
+    /// `session/new` / `session/load` の応答の `_meta` を受け取る（agy は契約の tier を
+    /// `antigravity.tier` に載せる）。`_meta` が無ければ呼ばない。既定は何もしない。
+    pub on_session_meta: SessionMetaCallback,
+    /// context の使用量を、turn の終わりを待たずに `ContextUsage` で出す。false（既定）は従来どおり
+    /// `TurnCompleted` にだけ載せる。load の間は出さず、会話の確定の時に最新の 1 件を出す。
+    pub live_usage: bool,
     pub history_limits: HistoryLimits,
     /// turn の最中に `submit` された発話を、turn の終わりを待たずに engine へ送る（steer）。
     /// engine が「走っている turn に後から prompt を足す」ことを受け付ける時だけ true にする
@@ -137,6 +149,9 @@ impl Default for HostOptions {
             permission: Arc::new(permission::allow),
             on_session: Arc::new(|_| Ok(())),
             on_stderr: Arc::new(|_| {}),
+            on_session_title: Arc::new(|_| {}),
+            on_session_meta: Arc::new(|_| {}),
+            live_usage: false,
             history_limits: HistoryLimits::default(),
             steer: false,
             parent_transcript: Arc::new(crate::subagent::agy_parent_transcript),
@@ -363,6 +378,11 @@ struct Shared {
     intent: Vec<(String, String)>,
     /// `(使用中の token, window)`。
     usage: Option<(u64, u64)>,
+    /// 今の（終わっていれば最後の）turn の内訳。次の turn の始まりで消す。
+    turn_usage: Option<TurnUsage>,
+    /// engine が付けた最新の題と、[`HostOptions::on_session_title`] に渡した題。
+    title: Option<String>,
+    title_notified: Option<String>,
     history: History,
     in_turn: bool,
     session_init: Option<ConversationEvent>,
@@ -428,9 +448,56 @@ impl Ctx {
     fn snapshot(&self) -> HistorySnapshot {
         self.shared().snapshot()
     }
+
+    /// 使用量を覚え、`live` で値が変わっていれば出す。内訳の無い通知は、今の内訳を消さない。
+    fn record_usage(&self, usage: (u64, u64), turn_usage: Option<TurnUsage>, live: bool) {
+        let mut shared = self.shared();
+        let before = shared.context_usage();
+        shared.usage = Some(usage);
+        if turn_usage.is_some() {
+            shared.turn_usage = turn_usage;
+        }
+        let after = shared.context_usage();
+        if live && before != after {
+            self.emit_usage(&shared);
+        }
+    }
+
+    /// 今の使用量を出す（[`HostOptions::live_usage`] の時だけ）。
+    fn emit_usage(&self, shared: &Shared) {
+        if self.options.live_usage
+            && let Some(event) = shared.context_usage()
+        {
+            self.emit(event);
+        }
+    }
+
+    /// 題が前に渡したものから変わっていれば、呼び手に渡す。
+    fn notify_title(&self) {
+        let title = {
+            let mut shared = self.shared();
+            if shared.title == shared.title_notified {
+                return;
+            }
+            shared.title_notified = shared.title.clone();
+            shared.title.clone()
+        };
+        if let Some(title) = title {
+            (self.options.on_session_title)(&title);
+        }
+    }
 }
 
 impl Shared {
+    fn context_usage(&self) -> Option<ConversationEvent> {
+        let (context_tokens, context_window) = self.usage?;
+        Some(ConversationEvent::ContextUsage {
+            context_tokens,
+            context_window,
+            turn_usage: self.turn_usage.clone(),
+        })
+    }
+
     /// 呼び手に渡す履歴。控えの後ろに、受け取ってまだ送っていない発話を待ちの順で並べる。
     ///
     /// 呼び手はこれで画面を作り直すので、ここに無い発話は画面から消える。まだ送っていない
@@ -547,6 +614,9 @@ impl AcpClientHost {
                 config_error: None,
                 intent: options.config_intent.clone(),
                 usage: None,
+                turn_usage: None,
+                title: None,
+                title_notified: None,
                 history: History::new(options.history_limits),
                 in_turn: false,
                 session_init: None,
@@ -634,6 +704,12 @@ impl AcpClientHost {
     /// 最後に出した `SessionInit`（開き直しで配り直す用）。
     pub fn session_init(&self) -> Option<ConversationEvent> {
         self.ctx.shared().session_init.clone()
+    }
+
+    /// 最新の context の使用量（`ContextUsage`、開き直しで配り直す用）。まだ届いていなければ None。
+    /// [`HostOptions::live_usage`] に関わらず読める。
+    pub fn context_usage(&self) -> Option<ConversationEvent> {
+        self.ctx.shared().context_usage()
     }
 
     /// 履歴の控え。会話の確定まで待つ。呼び手が `ReplayStart` 〜 `ReplayEnd` で包む。
@@ -765,6 +841,7 @@ async fn supervise<C: Connector>(
                 let mut shared = ctx.shared();
                 resume = shared.session_id.clone();
                 shared.history = History::new(ctx.options.history_limits);
+                shared.turn_usage = None;
                 shared.in_turn = false;
                 drop(shared);
                 restarting = Some(reply);
@@ -968,6 +1045,8 @@ async fn run_connection(
             if let Some(init) = ctx.build_session_init() {
                 ctx.emit(init);
             }
+            // load の間に溜めた使用量は、ここで最新の 1 件だけ出す。
+            ctx.emit_usage(&ctx.shared());
             if let Some(reply) = restarting.take() {
                 let _ = reply.send(Ok(ctx.snapshot()));
             }
@@ -1148,6 +1227,10 @@ async fn establish(
             message: format!("会話 ID を保存できません: {e}"),
         });
     }
+    if let Some(meta) = meta.get("_meta").filter(|m| m.is_object()) {
+        (ctx.options.on_session_meta)(meta);
+    }
+    ctx.notify_title();
     Ok(conn)
 }
 
@@ -1382,8 +1465,13 @@ impl Connection {
         self.session
             .send_prompt_blocks(blocks)
             .map_err(|e| e.to_string())?;
+        let starts_turn = !self.in_turn();
         self.open_prompts += 1;
         let mut shared = ctx.shared();
+        // 次の通知を待たずに消す（この turn が使用量を報告するとは限らない）。
+        if starts_turn && shared.turn_usage.take().is_some() {
+            ctx.emit_usage(&shared);
+        }
         shared.in_turn = true;
         // 送ったので、待ちから控えへ移す。控えには送信の時の text を入れる
         // （engine が返す写しには頼らない）。送信に失敗した時は、待ちに残したまま抜けている。
@@ -1459,7 +1547,15 @@ impl Connection {
             return;
         }
         if let Some(usage) = extract_usage_update(update) {
-            ctx.shared().usage = Some(usage);
+            let live = !replay && !self.initializing;
+            ctx.record_usage(usage, extract_turn_usage(update), live);
+            return;
+        }
+        if let Some(title) = extract_session_title(update) {
+            ctx.shared().title = Some(title);
+            if !replay && !self.initializing {
+                ctx.notify_title();
+            }
             return;
         }
         if let Some(mode) = extract_current_mode(update) {

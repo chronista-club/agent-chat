@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 
+use agent_chat_protocol::TurnUsage;
+
 /// `session/new` / `session/load` の result から `(model, permission_mode)` を抽出する（純関数）。
 ///
 /// - `model`: `models.currentModelId` を優先し、無ければ `configOptions` の `id=="model"` の `currentValue`。
@@ -98,6 +100,35 @@ pub fn extract_usage_update(update: &serde_json::Value) -> Option<(u64, u64)> {
     Some((used, size))
 }
 
+/// `usage_update` の `_meta.antigravity.turnUsage` から turn の内訳を抽出する（純関数）。
+///
+/// キー名は agy 1.6.4 の binary の struct tag から取った（cache は `cachedReadTokens`）。
+/// 読める項目が 1 つも無ければ None。
+pub fn extract_turn_usage(update: &serde_json::Value) -> Option<TurnUsage> {
+    let raw = update.pointer("/_meta/antigravity/turnUsage")?;
+    let tokens = |key: &str| raw.get(key).and_then(serde_json::Value::as_u64);
+    let usage = TurnUsage {
+        input_tokens: tokens("inputTokens"),
+        output_tokens: tokens("outputTokens"),
+        thought_tokens: tokens("thoughtTokens"),
+        cached_read_tokens: tokens("cachedReadTokens"),
+    };
+    (usage != TurnUsage::default()).then_some(usage)
+}
+
+/// `session/update` の `session_info_update` から空でない title を抽出する（純関数）。
+pub fn extract_session_title(update: &serde_json::Value) -> Option<String> {
+    if update.get("sessionUpdate").and_then(|v| v.as_str()) != Some("session_info_update") {
+        return None;
+    }
+    update
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +194,42 @@ mod tests {
             None,
             "window が 0 なら載せない"
         );
+    }
+
+    #[test]
+    fn session_title_is_read_only_from_a_non_empty_info_update() {
+        let title = |update| extract_session_title(&update);
+        assert_eq!(
+            title(
+                serde_json::json!({"sessionUpdate": "session_info_update", "title": " 設計の相談 "})
+            ),
+            Some("設計の相談".to_string())
+        );
+        for update in [
+            serde_json::json!({"sessionUpdate": "session_info_update", "title": "  "}),
+            serde_json::json!({"sessionUpdate": "session_info_update", "title": null}),
+            serde_json::json!({"sessionUpdate": "session_info_update", "updatedAt": "2026-12-24"}),
+            serde_json::json!({"sessionUpdate": "tool_call", "title": "ls"}),
+        ] {
+            assert_eq!(title(update.clone()), None, "{update}");
+        }
+    }
+
+    #[test]
+    fn turn_usage_keeps_only_the_reported_items() {
+        let update = |usage| serde_json::json!({"_meta": {"antigravity": {"turnUsage": usage}}});
+        assert_eq!(
+            extract_turn_usage(&update(
+                serde_json::json!({"inputTokens": 7, "cachedReadTokens": 0, "outputTokens": "x"})
+            )),
+            Some(TurnUsage {
+                input_tokens: Some(7),
+                cached_read_tokens: Some(0),
+                ..TurnUsage::default()
+            })
+        );
+        assert_eq!(extract_turn_usage(&update(serde_json::json!({}))), None);
+        assert_eq!(extract_turn_usage(&update(serde_json::json!(true))), None);
+        assert_eq!(extract_turn_usage(&serde_json::json!({"used": 1})), None);
     }
 }

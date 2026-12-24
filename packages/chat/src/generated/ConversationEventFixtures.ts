@@ -237,6 +237,22 @@ export const CONVERSATION_EVENT_FIXTURES = {
     "context_tokens": 12345,
     "context_window": 200000
   },
+  context_usage_minimal: {
+    "kind": "context_usage",
+    "context_tokens": 9786,
+    "context_window": 1048576
+  },
+  context_usage_full: {
+    "kind": "context_usage",
+    "context_tokens": 12345,
+    "context_window": 1048576,
+    "turn_usage": {
+      "input_tokens": 11000,
+      "output_tokens": 900,
+      "thought_tokens": 445,
+      "cached_read_tokens": 8000
+    }
+  },
   now_line: {
     "kind": "now_line",
     "text": "panic 箇所を特定中"
