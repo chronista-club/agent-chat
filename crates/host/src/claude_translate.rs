@@ -32,7 +32,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-use agent_chat_protocol::event::{ConversationEvent, PlanEntry, SubagentRole};
+use agent_chat_protocol::event::{ConversationEvent, PermissionDenial, PlanEntry, SubagentRole};
 
 /// 1 engine プロセスの stream を通す翻訳器（プロセスごとに 1 個、可変状態を持つ）。
 #[derive(Debug, Default)]
@@ -68,11 +68,20 @@ pub struct ClaudeTranslator {
     /// error result は「停止による正常な turn の終わり」= [`ConversationEvent::TurnCompleted`] に
     /// 読み替える。turn 終端（`result`）で false に戻す。
     saw_interrupt_marker: bool,
-    /// subagent の task_id → 親の `Agent` tool_use の id。
+    /// 進行中の task。
     ///
-    /// `task_updated` 行は `tool_use_id` を持たない（実測）ので、`task_started` で覚えた親に結ぶ。
-    /// subagent 以外の task（background Bash 等）は登録しない = 後続行も捨てる。
-    subagent_tasks: HashMap<String, String>,
+    /// `task_updated` 行は種別も `tool_use_id` も持たない（実測）ので、`task_started` で覚えたものに結ぶ。
+    /// 扱わない種別の task は登録しない = 後続行も捨てる。
+    tasks: HashMap<String, TaskOrigin>,
+}
+
+/// task を起こした tool 呼び出し（種別ごと）。
+#[derive(Debug, Clone)]
+enum TaskOrigin {
+    /// 親の `Agent` tool_use の id。
+    Subagent(String),
+    /// `Bash` / `Monitor` の tool_use の id。
+    Shell(Option<String>),
 }
 
 /// subagent の tool_result を chat に出す上限（文字数）。超えた分は件数だけ添えて切る。
@@ -205,13 +214,13 @@ impl ClaudeTranslator {
                     commits_transcript: true,
                 }
             }
-            RawLine::Result(res) => Ingested::events(vec![self.on_result(res)]),
+            RawLine::Result(res) => Ingested::events(self.on_result(res)),
             // Process hosts own control routing, separately from transcript boundaries.
             RawLine::ControlRequest { .. } | RawLine::ControlCancelRequest { .. } => {
                 Ingested::default()
             }
-            // rate_limit_event 等は破棄。
-            RawLine::Other => Ingested::default(),
+            // keep_alive（生存確認だけの行）と rate_limit_event 等は破棄。
+            RawLine::KeepAlive | RawLine::Other => Ingested::default(),
         }
     }
 
@@ -221,7 +230,15 @@ impl ClaudeTranslator {
             Some("task_started" | "task_progress" | "task_updated" | "task_notification") => {
                 return self.on_task(sys).into_iter().collect();
             }
-            // 他の system subtype（hook_started / status / thinking_tokens …）は破棄。
+            Some("status") => return vec![ConversationEvent::EngineStatus { status: sys.status }],
+            Some("thinking_tokens") => {
+                return sys
+                    .estimated_tokens
+                    .map(|estimated_tokens| ConversationEvent::ThinkingTokens { estimated_tokens })
+                    .into_iter()
+                    .collect();
+            }
+            // 他の system subtype（hook_started / background_tasks_changed …）は破棄。
             _ => return Vec::new(),
         }
         let Some(session_id) = sys.session_id else {
@@ -251,35 +268,57 @@ impl ClaudeTranslator {
         }]
     }
 
-    /// `task_*` 行を [`ConversationEvent::SubagentTask`] に写す（subagent 以外の task は None）。
+    /// `task_*` 行を [`ConversationEvent::SubagentTask`] / [`ConversationEvent::ShellTask`] に写す
+    /// （他の種別の task は None）。
     ///
-    /// 4 種の行はどれも同じ task の部分的なスナップショット（実測 2026-10-10, 2.1.295）:
-    /// - `task_started`: 親が付けた説明 / subagent_type / is_backgrounded / task_type
-    /// - `task_progress`: 子の現在の作業（description）/ last_tool_name / usage
-    /// - `task_updated`: `patch.status`（**tool_use_id が無い**）
-    /// - `task_notification`: 最終 status / summary / usage
+    /// 4 種の行はどれも同じ task の部分的なスナップショット（実測 2.1.295 / 2.1.355）:
+    /// - `task_started`: 説明 / task_type / is_backgrounded / （subagent のみ）subagent_type
+    /// - `task_progress`: 子の現在の作業（description）/ last_tool_name / usage（shell では未観測）
+    /// - `task_updated`: `patch` の `status` か `is_backgrounded`（**種別も tool_use_id も無い**）
+    /// - `task_notification`: 最終 status / summary / usage（shell は直下の `duration_ms`）
     fn on_task(&mut self, sys: RawSystem) -> Option<ConversationEvent> {
         let task_id = sys.task_id?;
         let subtype = sys.subtype.as_deref();
         if subtype == Some("task_started") {
-            let is_agent =
-                sys.task_type.as_deref() == Some("local_agent") || sys.subagent_type.is_some();
-            if !is_agent {
+            let task_type = sys.task_type.as_deref();
+            let origin = if task_type == Some("local_agent") || sys.subagent_type.is_some() {
+                TaskOrigin::Subagent(sys.tool_use_id.clone()?)
+            } else if task_type == Some("local_bash") {
+                TaskOrigin::Shell(sys.tool_use_id.clone())
+            } else {
                 return None;
-            }
-            self.subagent_tasks
-                .insert(task_id.clone(), sys.tool_use_id.clone()?);
+            };
+            self.tasks.insert(task_id.clone(), origin);
         }
-        let parent_tool_use_id = self.subagent_tasks.get(&task_id)?.clone();
-        let status = match subtype {
-            Some("task_started" | "task_progress") => "running".to_string(),
-            Some("task_updated") => sys.patch.and_then(|p| p.status)?,
-            _ => sys.status.unwrap_or_else(|| "completed".to_string()),
-        };
         // 終わった task は表から落とす（以降の行は来ない。来ても捨てて害は無い）。
-        if subtype == Some("task_notification") {
-            self.subagent_tasks.remove(&task_id);
-        }
+        let origin = if subtype == Some("task_notification") {
+            self.tasks.remove(&task_id)?
+        } else {
+            self.tasks.get(&task_id)?.clone()
+        };
+        let patch = sys.patch.unwrap_or_default();
+        let running = || "running".to_string();
+        let status = match subtype {
+            Some("task_started" | "task_progress") => Some(running()),
+            Some("task_updated") => patch.status,
+            _ => Some(sys.status.unwrap_or_else(|| "completed".to_string())),
+        };
+        let parent_tool_use_id = match origin {
+            TaskOrigin::Subagent(parent) => parent,
+            TaskOrigin::Shell(tool_use_id) => {
+                return Some(ConversationEvent::ShellTask {
+                    task_id,
+                    tool_use_id,
+                    // 前景から背景へ移っただけの `patch` は status を持たない。
+                    status: status.or_else(|| patch.is_backgrounded.map(|_| running()))?,
+                    description: sys.description,
+                    backgrounded: sys.is_backgrounded.or(patch.is_backgrounded),
+                    duration_ms: sys.duration_ms,
+                    summary: sys.summary,
+                });
+            }
+        };
+        let status = status?;
         let usage = sys.usage.unwrap_or_default();
         Some(ConversationEvent::SubagentTask {
             parent_tool_use_id,
@@ -367,11 +406,12 @@ impl ClaudeTranslator {
         }
     }
 
-    fn on_result(&mut self, res: RawResult) -> ConversationEvent {
+    fn on_result(&mut self, res: RawResult) -> Vec<ConversationEvent> {
         // turn 終端 — 次 turn のために delta 観測フラグを戻す（[`Self::saw_text_delta`]）。
         self.saw_text_delta = false;
         let interrupted = std::mem::take(&mut self.saw_interrupt_marker);
-        if res.is_error && !interrupted {
+        let outcome = res.outcome();
+        let end = if res.is_error && !interrupted {
             ConversationEvent::Error {
                 message: res
                     .result
@@ -384,7 +424,8 @@ impl ClaudeTranslator {
                 context_tokens: self.last_context_tokens,
                 context_window: self.context_window(&res.model_usage),
             }
-        }
+        };
+        outcome.into_iter().chain([end]).collect()
     }
 
     /// `result.modelUsage` から本 session の context window（ゲージの分母）を選ぶ。
@@ -601,6 +642,8 @@ enum RawLine {
     ControlCancelRequest {
         request_id: String,
     },
+    /// 背景タスクの終わりを待つ間などに届く、中身の無い生存確認（`{"type":"keep_alive"}`）。
+    KeepAlive,
     /// rate_limit_event / 未知 type を全て吸収。
     #[serde(other)]
     Other,
@@ -788,6 +831,12 @@ struct RawSystem {
     /// `task_updated` の差分（`{"status":"completed","end_time":…}`）。
     #[serde(default)]
     patch: Option<RawTaskPatch>,
+    /// shell task の `task_notification` だけが直下に持つ（subagent は `usage` の中）。
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    /// `thinking_tokens` 行の累計。
+    #[serde(default)]
+    estimated_tokens: Option<u64>,
 }
 
 /// task_* 行の `usage`（子の累計）。
@@ -801,10 +850,12 @@ struct RawTaskUsage {
     duration_ms: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct RawTaskPatch {
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    is_backgrounded: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -903,6 +954,41 @@ struct RawResult {
     /// ⚠️ result 行では camelCase（init の `permissionMode` と同じく混在スキーマ）。
     #[serde(default, rename = "modelUsage")]
     model_usage: HashMap<String, RawModelUsage>,
+    // ↓ 表示用の詳細。型が変わっても行ごと落とさない（落とすと turn が閉じない）よう生の値で受ける。
+    #[serde(default)]
+    terminal_reason: serde_json::Value,
+    #[serde(default)]
+    stop_reason: serde_json::Value,
+    #[serde(default)]
+    duration_ms: serde_json::Value,
+    #[serde(default)]
+    permission_denials: serde_json::Value,
+}
+
+impl RawResult {
+    /// [`ConversationEvent::TurnOutcome`]（詳細が 1 つも無ければ None）。
+    fn outcome(&self) -> Option<ConversationEvent> {
+        let terminal_reason = self.terminal_reason.as_str().map(str::to_string);
+        let stop_reason = self.stop_reason.as_str().map(str::to_string);
+        let duration_ms = self.duration_ms.as_u64();
+        let permission_denials: Vec<_> = self
+            .permission_denials
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| PermissionDenial::deserialize(d).ok())
+            .collect();
+        (terminal_reason.is_some()
+            || stop_reason.is_some()
+            || duration_ms.is_some()
+            || !permission_denials.is_empty())
+        .then_some(ConversationEvent::TurnOutcome {
+            terminal_reason,
+            stop_reason,
+            duration_ms,
+            permission_denials,
+        })
+    }
 }
 
 /// `result.modelUsage` の 1 entry（context ゲージの分母 + 主 model 判定に要る field のみ）。
@@ -1180,15 +1266,190 @@ mod tests {
         );
     }
 
-    /// subagent 以外の task（background Bash 等）は SubagentTask にしない。
-    /// task_started で subagent と分からなかった task_id の後続行も捨てる。
+    /// 背景 Bash は [`ConversationEvent::ShellTask`] になる（2.1.355 の実測行）。
+    /// `task_updated` の `killed` と `task_notification` の `stopped` は、どちらもそのまま運ぶ。
     #[test]
-    fn non_agent_task_is_ignored() {
+    fn background_bash_becomes_shell_task_not_subagent() {
         let mut t = ClaudeTranslator::new();
-        let started = r#"{"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"toolu_bash","description":"npm run dev","task_type":"local_bash"}"#;
-        let progress = r#"{"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"toolu_bash","status":"completed"}"#;
-        assert!(t.ingest(started).events.is_empty());
-        assert!(t.ingest(progress).events.is_empty());
+        let evs: Vec<_> = [
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"tick loop","start_time":1798123971638}]}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"b1","run_id":"r","tool_use_id":"toolu_b","description":"tick loop","is_backgrounded":true,"task_type":"local_bash"}"#,
+            r#"{"type":"system","subtype":"task_updated","task_id":"b1","run_id":"r","patch":{"status":"killed","end_time":1798123976364}}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"b1","run_id":"r","tool_use_id":"toolu_b","status":"stopped","output_file":"/tmp/b1.output","summary":"tick loop","duration_ms":4726}"#,
+            r#"{"type":"system","subtype":"task_updated","task_id":"b1","patch":{"status":"completed"}}"#,
+        ]
+        .iter()
+        .flat_map(|l| t.ingest(l).events)
+        .collect();
+        let task = |status: &str| ShellFields {
+            status: status.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            evs,
+            vec![
+                shell_event(ShellFields {
+                    description: Some("tick loop".into()),
+                    backgrounded: Some(true),
+                    ..task("running")
+                }),
+                shell_event(task("killed")),
+                shell_event(ShellFields {
+                    duration_ms: Some(4726),
+                    summary: Some("tick loop".into()),
+                    ..task("stopped")
+                }),
+            ]
+        );
+    }
+
+    /// 前景の Bash も数秒続くと `task_started` が出る。後から背景へ回ると `patch` は status を持たない。
+    #[test]
+    fn foreground_bash_moved_to_background_keeps_running() {
+        let mut t = ClaudeTranslator::new();
+        let started = r#"{"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"toolu_b","description":"sleep","is_backgrounded":false,"task_type":"local_bash"}"#;
+        assert!(matches!(
+            t.ingest(started).events.as_slice(),
+            [ConversationEvent::ShellTask {
+                backgrounded: Some(false),
+                ..
+            }]
+        ));
+        let moved = r#"{"type":"system","subtype":"task_updated","task_id":"b1","patch":{"is_backgrounded":true}}"#;
+        assert_eq!(
+            t.ingest(moved).events,
+            vec![shell_event(ShellFields {
+                status: "running".into(),
+                backgrounded: Some(true),
+                ..Default::default()
+            })]
+        );
+        let unrelated =
+            r#"{"type":"system","subtype":"task_updated","task_id":"b1","patch":{"end_time":1}}"#;
+        assert!(t.ingest(unrelated).events.is_empty());
+    }
+
+    #[derive(Default)]
+    struct ShellFields {
+        status: String,
+        description: Option<String>,
+        backgrounded: Option<bool>,
+        duration_ms: Option<u64>,
+        summary: Option<String>,
+    }
+
+    fn shell_event(f: ShellFields) -> ConversationEvent {
+        ConversationEvent::ShellTask {
+            task_id: "b1".into(),
+            tool_use_id: Some("toolu_b".into()),
+            status: f.status,
+            description: f.description,
+            backgrounded: f.backgrounded,
+            duration_ms: f.duration_ms,
+            summary: f.summary,
+        }
+    }
+
+    /// 種別の分からない task と、`task_started` を見ていない task_id は捨てる。
+    #[test]
+    fn unknown_task_is_ignored() {
+        let mut t = ClaudeTranslator::new();
+        for line in [
+            r#"{"type":"system","subtype":"task_started","task_id":"w1","tool_use_id":"toolu_w","description":"x","task_type":"local_workflow"}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"w1","status":"completed"}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"b9","status":"completed"}"#,
+        ] {
+            assert!(t.ingest(line).events.is_empty(), "{line}");
+        }
+    }
+
+    /// 2.1.355 の実測行。`status: null` は「終わった」で、行が無いのとは違う。
+    #[test]
+    fn status_and_thinking_tokens_become_volatile_events() {
+        let mut t = ClaudeTranslator::new();
+        let status = |s: Option<&str>| {
+            vec![ConversationEvent::EngineStatus {
+                status: s.map(str::to_string),
+            }]
+        };
+        for (line, want) in [
+            (
+                r#"{"type":"system","subtype":"status","status":"requesting","session_id":"s","uuid":"u"}"#,
+                status(Some("requesting")),
+            ),
+            (
+                r#"{"type":"system","subtype":"status","status":"compacting"}"#,
+                status(Some("compacting")),
+            ),
+            (
+                r#"{"type":"system","subtype":"status","status":null,"compact_result":"success"}"#,
+                status(None),
+            ),
+            (
+                r#"{"type":"system","subtype":"thinking_tokens","estimated_tokens":219,"estimated_tokens_delta":169}"#,
+                vec![ConversationEvent::ThinkingTokens {
+                    estimated_tokens: 219,
+                }],
+            ),
+            (
+                r#"{"type":"system","subtype":"thinking_tokens"}"#,
+                Vec::new(),
+            ),
+        ] {
+            let got = t.ingest(line);
+            assert_eq!(got.events, want, "{line}");
+            assert!(!got.commits_transcript, "{line}");
+        }
+    }
+
+    /// 背景タスクを待つ間、30 秒ごとに届く行（実測はこの 1 field だけ）。
+    #[test]
+    fn keep_alive_is_accepted_silently() {
+        assert!(matches!(
+            serde_json::from_str::<RawLine>(r#"{"type":"keep_alive"}"#),
+            Ok(RawLine::KeepAlive)
+        ));
+        let mut t = ClaudeTranslator::new();
+        assert_eq!(t.ingest(r#"{"type":"keep_alive"}"#), Ingested::default());
+    }
+
+    /// turn の結果の詳細は、turn を閉じる event の直前に出る。拒否された tool の入力は運ばない。
+    #[test]
+    fn result_details_precede_the_end_of_the_turn() {
+        let mut t = ClaudeTranslator::new();
+        let line = r#"{"type":"result","subtype":"success","is_error":false,"session_id":"s","stop_reason":"end_turn","terminal_reason":"completed","duration_ms":2354,"duration_api_ms":2012,"permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_1","tool_input":{"command":"touch s3cret"}}]}"#;
+        let evs = t.ingest(line).events;
+        assert_eq!(
+            evs[0],
+            ConversationEvent::TurnOutcome {
+                terminal_reason: Some("completed".into()),
+                stop_reason: Some("end_turn".into()),
+                duration_ms: Some(2354),
+                permission_denials: vec![PermissionDenial {
+                    tool_name: "Bash".into(),
+                    tool_use_id: Some("toolu_1".into()),
+                }],
+            }
+        );
+        assert!(matches!(evs[1], ConversationEvent::TurnCompleted { .. }));
+        assert_eq!(evs.len(), 2);
+        assert!(!serde_json::to_string(&evs).unwrap().contains("s3cret"));
+
+        let failed = r#"{"type":"result","subtype":"error_max_turns","is_error":true,"session_id":"s","result":"boom","terminal_reason":"max_turns","duration_ms":5}"#;
+        assert!(matches!(
+            t.ingest(failed).events.as_slice(),
+            [
+                ConversationEvent::TurnOutcome { .. },
+                ConversationEvent::Error { .. }
+            ]
+        ));
+
+        // 詳細の形が変わっても turn は閉じる。
+        let odd = r#"{"type":"result","is_error":false,"session_id":"s","terminal_reason":{"x":1},"duration_ms":-1.5,"permission_denials":null}"#;
+        assert!(matches!(
+            t.ingest(odd).events.as_slice(),
+            [ConversationEvent::TurnCompleted { .. }]
+        ));
     }
 
     /// 親の user(tool_result) は従来どおり ToolCallUpdate になる（退行していない）。
@@ -1389,7 +1650,7 @@ mod tests {
         }
     }
 
-    /// ノイズ行（hook / status / rate_limit / delta 済みの assistant スナップショット）は無視。
+    /// ノイズ行（hook / rate_limit / delta 済みの assistant スナップショット）は無視。
     #[test]
     fn ignores_noise_lines() {
         let mut t = ClaudeTranslator::new();
@@ -1400,7 +1661,6 @@ mod tests {
         );
         for line in [
             r#"{"type":"system","subtype":"hook_started"}"#,
-            r#"{"type":"system","subtype":"status"}"#,
             r#"{"type":"system","subtype":"thinking_tokens"}"#,
             r#"{"type":"rate_limit_event"}"#,
             r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"snapshot"}]},"session_id":"s"}"#,

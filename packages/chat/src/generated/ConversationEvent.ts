@@ -5,6 +5,7 @@ import type { CodexPermission } from "./CodexPermission";
 import type { CodexQuestion } from "./CodexQuestion";
 import type { CodexQueueView } from "./CodexQueueView";
 import type { McpServerStatus } from "./McpServerStatus";
+import type { PermissionDenial } from "./PermissionDenial";
 import type { PlanEntry } from "./PlanEntry";
 import type { QuestionSpec } from "./QuestionSpec";
 import type { Request } from "./Request";
@@ -61,7 +62,19 @@ last_tool_name?: string, total_tokens?: number, tool_uses?: number, duration_ms?
 /**
  * 完了時の要約（`task_notification` のみ）。
  */
-summary?: string, } | { "kind": "plan", entries: Array<PlanEntry>, } | { "kind": "turn_completed", session_id: string, cost_usd?: number, 
+summary?: string, } | { "kind": "shell_task", task_id: string, 
+/**
+ * 起こした tool 呼び出し（`Bash` / `Monitor`）の [`Self::ToolCall`] の `id`。
+ */
+tool_use_id?: string, 
+/**
+ * `running` 以外は終わり（claude の値をそのまま運ぶ: `completed` / `failed` / `killed` / `stopped`）。
+ */
+status: string, description?: string, backgrounded?: boolean, duration_ms?: number, 
+/**
+ * 終わった時の要約（終了コードを含む文）。
+ */
+summary?: string, } | { "kind": "engine_status", status?: string, } | { "kind": "thinking_tokens", estimated_tokens: number, } | { "kind": "plan", entries: Array<PlanEntry>, } | { "kind": "turn_completed", session_id: string, cost_usd?: number, 
 /**
  * 現在の会話が占める context tokens（ゲージの分子）。
  */
@@ -69,7 +82,19 @@ context_tokens?: number,
 /**
  * モデルの context window 総量（ゲージの分母）。
  */
-context_window?: number, } | { "kind": "context_usage", context_tokens: number, context_window: number, turn_usage?: TurnUsage, } | { "kind": "now_line", text: string, } | { "kind": "error", message: string, } | { "kind": "engine_exited", message: string, } | { "kind": "question", 
+context_window?: number, } | { "kind": "turn_outcome", 
+/**
+ * turn が終わった理由（claude: `completed` / `aborted_tools` …）。
+ */
+terminal_reason?: string, 
+/**
+ * 最後の応答の停止理由（claude: `end_turn` / `tool_use` …）。
+ */
+stop_reason?: string, duration_ms?: number, 
+/**
+ * この turn で拒否された tool。
+ */
+permission_denials?: Array<PermissionDenial>, } | { "kind": "context_usage", context_tokens: number, context_window: number, turn_usage?: TurnUsage, } | { "kind": "now_line", text: string, } | { "kind": "error", message: string, } | { "kind": "engine_exited", message: string, } | { "kind": "question", 
 /**
  * `control_response` の request_id マッチング用（回答時に GUI から戻す）。
  */

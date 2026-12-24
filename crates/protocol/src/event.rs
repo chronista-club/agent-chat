@@ -240,6 +240,51 @@ pub enum ConversationEvent {
         summary: Option<String>,
     },
 
+    /// shell コマンドの実行状態（claude の `local_bash` task。`Monitor` もこの種別で届く）。
+    ///
+    /// [`Self::SubagentTask`] とは別の語彙にする: 会話を持つ子ではなく、発話も token も無い。
+    /// どの event も同じ task の**部分的な**スナップショットなので、`task_id` ごとに「来た field で
+    /// 上書き」して畳む（None = 前の値を保つ）。前景のコマンドも長引くと届くので、背景かどうかは
+    /// `backgrounded` で見分ける（途中で前景から背景へ変わる）。
+    ///
+    /// 揮発の進捗表示なので replay log には記録しない（consumer の記録側が落とす）。
+    ShellTask {
+        task_id: String,
+        /// 起こした tool 呼び出し（`Bash` / `Monitor`）の [`Self::ToolCall`] の `id`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        tool_use_id: Option<String>,
+        /// `running` 以外は終わり（claude の値をそのまま運ぶ: `completed` / `failed` / `killed` / `stopped`）。
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        backgrounded: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional, type = "number"))]
+        duration_ms: Option<u64>,
+        /// 終わった時の要約（終了コードを含む文）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        summary: Option<String>,
+    },
+
+    /// engine が今していること（claude の `system/status`: `requesting` / `compacting`）。
+    /// `None` は「終わった」。揮発の表示なので replay log には記録しない（[`Self::NowLine`] と同じ）。
+    EngineStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        status: Option<String>,
+    },
+
+    /// 進行中の思考の token の概算（API 要求ごとに 0 から数え直した累計）。揮発（replay log に記録しない）。
+    ThinkingTokens {
+        #[cfg_attr(feature = "typescript", ts(type = "number"))]
+        estimated_tokens: u64,
+    },
+
     /// plan（TodoWrite の input から導出）。plan ウィジェット用。
     Plan {
         entries: Vec<PlanEntry>,
@@ -264,6 +309,31 @@ pub enum ConversationEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "typescript", ts(optional, type = "number"))]
         context_window: Option<u64>,
+    },
+
+    /// 終わった turn の詳細。[`Self::TurnCompleted`] / [`Self::Error`] の**直前**に出る。
+    ///
+    /// turn を閉じる合図ではない（閉じるのは後続の event）。engine が詳細を運ばなければ出ない。
+    /// 揮発の表示なので replay log には記録しない。
+    TurnOutcome {
+        /// turn が終わった理由（claude: `completed` / `aborted_tools` …）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        terminal_reason: Option<String>,
+        /// 最後の応答の停止理由（claude: `end_turn` / `tool_use` …）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        stop_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional, type = "number"))]
+        duration_ms: Option<u64>,
+        /// この turn で拒否された tool。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(
+            feature = "typescript",
+            ts(as = "Option<Vec<PermissionDenial>>", optional)
+        )]
+        permission_denials: Vec<PermissionDenial>,
     },
 
     /// context の使用量の途中経過。turn の終わりを待たずにゲージを動かす。
@@ -359,6 +429,16 @@ pub enum ConversationEvent {
         request_id: String,
         error: Option<String>,
     },
+}
+
+/// 拒否された tool 呼び出し。入力は秘密値を含み得るので運ばない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(TS))]
+pub struct PermissionDenial {
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub tool_use_id: Option<String>,
 }
 
 /// 今の turn の token の内訳。engine が報告した項目だけを持つ。

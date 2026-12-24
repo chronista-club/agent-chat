@@ -212,6 +212,48 @@ export const CONVERSATION_EVENT_FIXTURES = {
     "duration_ms": 1122,
     "summary": "要約"
   },
+  shell_task_minimal: {
+    "kind": "shell_task",
+    "task_id": "b1",
+    "status": "killed"
+  },
+  shell_task_full: {
+    "kind": "shell_task",
+    "task_id": "b1",
+    "tool_use_id": "toolu_04",
+    "status": "failed",
+    "description": "fail job",
+    "backgrounded": true,
+    "duration_ms": 9015,
+    "summary": "Background command \"fail job\" failed with exit code 3"
+  },
+  engine_status: {
+    "kind": "engine_status",
+    "status": "requesting"
+  },
+  engine_status_cleared: {
+    "kind": "engine_status"
+  },
+  thinking_tokens: {
+    "kind": "thinking_tokens",
+    "estimated_tokens": 219
+  },
+  turn_outcome_minimal: {
+    "kind": "turn_outcome",
+    "duration_ms": 5
+  },
+  turn_outcome_full: {
+    "kind": "turn_outcome",
+    "terminal_reason": "completed",
+    "stop_reason": "end_turn",
+    "duration_ms": 2354,
+    "permission_denials": [
+      {
+        "tool_name": "Bash",
+        "tool_use_id": "toolu_05"
+      }
+    ]
+  },
   plan: {
     "kind": "plan",
     "entries": [
