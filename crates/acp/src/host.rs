@@ -19,7 +19,8 @@ use std::time::Duration;
 use agent_chat_protocol::{ConversationEvent, TurnUsage};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, ImageContent, InitializeRequest, PromptResponse,
+    CancelNotification, CloseSessionRequest, ContentBlock, ImageContent, InitializeRequest,
+    LoadSessionRequest, McpServer, Meta, NewSessionRequest, PromptResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionConfigId, SetSessionConfigOptionRequest, TextContent,
 };
@@ -32,6 +33,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 
 use crate::config::{AcpConfigOption, AcpConfigView, needs_apply, parse_config_options};
+use crate::fork::ForkSupport;
 use crate::history::{History, HistoryLimits, HistorySnapshot};
 use crate::permission::{self, PermissionDecision};
 use crate::session_meta::{
@@ -101,6 +103,21 @@ pub struct HostOptions {
     pub cancel_grace: Duration,
     /// 会話の確定の後に当て直す `(config id, 値)`。agy は load の後に既定へ戻る。
     pub config_intent: Vec<(String, String)>,
+    /// system prompt の末尾に足す文（`_meta.antigravity.systemPrompt.append`、agy だけが読む）。
+    /// `session/new` と `session/load` の両方に載せる。
+    ///
+    /// ⚠️ agy 1.6.4 の実測: `session/new` で渡した文は会話に保存され、分岐した会話も引き継ぐ。
+    /// `session/load` で渡した文は、置き換えではなく**足され**、その process の間だけ効く。
+    /// 会話や起動ごとに変わる値を書く時は、古い値と並んでも正しく読める文にする。
+    pub system_prompt_append: Option<String>,
+    /// `cwd` のほかに作業 root にする directory（絶対 path）。`session/new` と `session/load` に載せる。
+    /// `sessionCapabilities.additionalDirectories` を名乗らない agent には送らない。
+    pub additional_directories: Vec<PathBuf>,
+    /// この会話のためにつなぐ MCP server。`session/new` と `session/load` に載せる。
+    /// 分岐（[`AcpClientHost::fork_session`]）には載せない（元の会話の身元でつながってしまう）。
+    pub mcp_servers: Vec<McpServer>,
+    /// 応答の id を `MessageAnchor` で出す（[`AcpClientHost::fork_session`] に渡せる）。既定は出さない。
+    pub message_anchors: bool,
     /// permission の要求への答え方。重い処理をしない（接続全体が止まる）。
     pub permission: PermissionPolicy,
     /// 会話が確定した時に sessionId を受け取る（アプリの永続化）。Err は `Error` event で出す。
@@ -146,6 +163,10 @@ impl Default for HostOptions {
             config_timeout: Duration::from_secs(15),
             cancel_grace: Duration::from_secs(3),
             config_intent: Vec::new(),
+            system_prompt_append: None,
+            additional_directories: Vec::new(),
+            mcp_servers: Vec::new(),
+            message_anchors: false,
             permission: Arc::new(permission::allow),
             on_session: Arc::new(|_| Ok(())),
             on_stderr: Arc::new(|_| {}),
@@ -157,6 +178,16 @@ impl Default for HostOptions {
             parent_transcript: Arc::new(crate::subagent::agy_parent_transcript),
             subagent_resolve_timeout: crate::subagent::DEFAULT_RESOLVE_TIMEOUT,
         }
+    }
+}
+
+impl HostOptions {
+    fn session_meta(&self) -> Option<Meta> {
+        let append = self.system_prompt_append.as_ref()?;
+        Some(Meta::from_iter([(
+            "antigravity".to_string(),
+            serde_json::json!({"systemPrompt": {"append": append}}),
+        )]))
     }
 }
 
@@ -535,6 +566,10 @@ enum Command {
         value: String,
         reply: Reply<Vec<AcpConfigOption>>,
     },
+    Fork {
+        message_id: Option<String>,
+        reply: Reply<String>,
+    },
     Restart {
         reply: Reply<HistorySnapshot>,
     },
@@ -759,6 +794,30 @@ impl AcpClientHost {
         rx.await.map_err(|_| self.dead())?
     }
 
+    /// 会話を同じ作業 directory の新しい会話に分岐し、その id を返す。今の会話はそのまま続けられる。
+    ///
+    /// `message_id` は `MessageAnchor` の id で、その応答を含む turn の直後で分岐する。None なら最新の位置。
+    /// 新しい会話はこの process から手放す（`session/close`）ので、呼び手は別の host の
+    /// [`HostOptions::resume`] で開く。別の作業 directory へは [`crate::fork_session_at`] を使う。
+    /// turn の最中と、待ちの発話がある間は [`HostError::Busy`]。
+    pub async fn fork_session(&self, message_id: Option<&str>) -> Result<String, HostError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::Fork {
+            message_id: message_id.map(str::to_string),
+            reply,
+        })?;
+        match tokio::time::timeout(self.ctx.options.establish_timeout, rx).await {
+            Ok(result) => result.map_err(|_| self.dead())?,
+            Err(_) => Err(HostError::Engine("分岐の応答がありません".to_string())),
+        }
+    }
+
+    /// turn の最中か、まだ送っていない発話があるか。待たずに読める。
+    pub fn is_busy(&self) -> bool {
+        let shared = self.ctx.shared();
+        shared.in_turn || !shared.pending.is_empty()
+    }
+
     /// host が終了したか（engine の終了、確定の失敗、`stop()`）。待たずに読める。
     /// true なら、この host はもう使えない。呼び手が作り直す。立て直しの途中は false。
     pub fn is_finished(&self) -> bool {
@@ -881,6 +940,7 @@ async fn supervise<C: Connector>(
                 // 送られなかった発話は、待ち（Shared.pending）の数で数える。
                 Command::Submit { .. } => {}
                 Command::Restart { reply } => drop(reply.send(Err(early.clone()))),
+                Command::Fork { reply, .. } => drop(reply.send(Err(early.clone()))),
                 Command::SetConfig { reply, .. } => drop(reply.send(Err(early.clone()))),
                 Command::RespondElicitation { reply, .. } => drop(reply.send(Err(early.clone()))),
                 Command::Interrupt => {}
@@ -936,7 +996,7 @@ async fn supervise<C: Connector>(
     }
 }
 
-fn with_stderr(message: String, stderr: &str) -> String {
+pub(crate) fn with_stderr(message: String, stderr: &str) -> String {
     if stderr.is_empty() {
         message
     } else {
@@ -1075,6 +1135,7 @@ struct Connection {
     session: ActiveSession<'static, Agent>,
     session_id: String,
     translator: AcpTranslator,
+    fork: ForkSupport,
     queue: VecDeque<(String, Vec<PromptImage>)>,
     /// engine へ送って、まだ応答（`PromptResponse`）が返っていない `session/prompt` の数。
     /// 1 以上の間が turn の最中。steer（[`HostOptions::steer`]）では 2 以上になりうる: 後の
@@ -1118,10 +1179,7 @@ async fn establish(
     let init = cx
         .send_request(
             InitializeRequest::new(ProtocolVersion::V1)
-                .client_info(agent_client_protocol::v1::schema::Implementation::new(
-                    "agent-chat-acp",
-                    env!("CARGO_PKG_VERSION"),
-                ))
+                .client_info(crate::fork::client_info())
                 .client_capabilities(capabilities),
         )
         .block_task()
@@ -1130,10 +1188,28 @@ async fn establish(
     tracing::debug!(agent = ?init.agent_info, "ACP initialize");
 
     let init_commands = extract_init_commands(&serde_json::to_value(&init).unwrap_or_default());
+    let additional_directories = if init
+        .agent_capabilities
+        .session_capabilities
+        .additional_directories
+        .is_some()
+    {
+        ctx.options.additional_directories.clone()
+    } else {
+        if !ctx.options.additional_directories.is_empty() {
+            tracing::warn!("engine が additionalDirectories に対応していないため、送らない");
+        }
+        Vec::new()
+    };
     let mut loaded = None;
     if let Some(session_id) = resume {
         match cx
-            .load_session(session_id.clone(), &ctx.cwd)
+            .load_session_from(
+                LoadSessionRequest::new(session_id.clone(), &ctx.cwd)
+                    .additional_directories(additional_directories.clone())
+                    .mcp_servers(ctx.options.mcp_servers.clone())
+                    .meta(ctx.options.session_meta()),
+            )
             .block_task()
             .start_session()
             .await
@@ -1163,7 +1239,12 @@ async fn establish(
             let SessionSetup {
                 session, response, ..
             } = cx
-                .build_session(&ctx.cwd)
+                .build_session_from(
+                    NewSessionRequest::new(&ctx.cwd)
+                        .additional_directories(additional_directories)
+                        .mcp_servers(ctx.options.mcp_servers.clone())
+                        .meta(ctx.options.session_meta()),
+                )
                 .block_task()
                 .start_session()
                 .await
@@ -1177,7 +1258,8 @@ async fn establish(
     let mut conn = Connection {
         session,
         session_id: session_id.clone(),
-        translator: AcpTranslator::new(),
+        translator: AcpTranslator::new().with_message_anchors(ctx.options.message_anchors),
+        fork: ForkSupport::of(&init.agent_capabilities),
         queue: VecDeque::new(),
         open_prompts: 0,
         init_deferred: false,
@@ -1409,6 +1491,52 @@ impl Connection {
                             return Exit::Dead(e.to_string());
                         }
                         config_pending += 1;
+                    }
+                    Some(Command::Fork { message_id, reply }) => {
+                        if self.in_turn() || !self.queue.is_empty() {
+                            let _ = reply.send(Err(HostError::Busy));
+                            continue;
+                        }
+                        let request = match self.fork.request(
+                            self.session_id.clone().into(),
+                            &ctx.cwd,
+                            message_id.as_deref(),
+                        ) {
+                            Ok(request) => request,
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                                continue;
+                            }
+                        };
+                        let closer = cx.clone();
+                        let sent = cx.send_request(request).on_receiving_result(
+                            async move |result| {
+                                let forked = match result {
+                                    Ok(response) => response.session_id,
+                                    Err(e) => {
+                                        let _ = reply.send(Err(HostError::Engine(format!(
+                                            "session/fork: {e}"
+                                        ))));
+                                        return Ok(());
+                                    }
+                                };
+                                // 呼び手が別の process で開く前に、この process から手放す。
+                                closer
+                                    .send_request(CloseSessionRequest::new(forked.clone()))
+                                    .on_receiving_result(async move |closed| {
+                                        if let Err(e) = closed {
+                                            tracing::warn!(
+                                                "分岐した会話の session/close に失敗: {e}"
+                                            );
+                                        }
+                                        let _ = reply.send(Ok(forked.to_string()));
+                                        Ok(())
+                                    })
+                            },
+                        );
+                        if let Err(e) = sent {
+                            return Exit::Dead(e.to_string());
+                        }
                     }
                     Some(Command::Restart { reply }) => {
                         if self.in_turn() || !self.queue.is_empty() || config_pending > 0 {

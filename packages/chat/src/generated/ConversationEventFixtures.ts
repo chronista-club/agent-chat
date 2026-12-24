@@ -237,6 +237,10 @@ export const CONVERSATION_EVENT_FIXTURES = {
     "context_tokens": 12345,
     "context_window": 200000
   },
+  message_anchor: {
+    "kind": "message_anchor",
+    "message_id": "step-3"
+  },
   context_usage_minimal: {
     "kind": "context_usage",
     "context_tokens": 9786,

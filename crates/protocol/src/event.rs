@@ -136,6 +136,15 @@ pub enum ConversationEvent {
         text: String,
     },
 
+    /// 次の [`Self::MessageChunk`] から始まる応答の、engine 側の id（分岐の起点に使う）。
+    ///
+    /// 会話の中身ではなく目印。GUI は次に来る本文の吹き出しに付ける。同じ id の続きには出ない。
+    /// 凍結語彙への additive variant。host は opt-in の時だけ出す（`agent-chat-acp` の
+    /// `HostOptions::message_anchors`）。
+    MessageAnchor {
+        message_id: String,
+    },
+
     /// Codex の発話単位。completed の全文で delta を置換し、質問構造を失わない。
     CodexMessage {
         item_id: String,

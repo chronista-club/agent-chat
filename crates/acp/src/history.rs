@@ -95,7 +95,7 @@ impl History {
                     self.truncated = true;
                 }
             }
-            E::Plan { .. } => {}
+            E::Plan { .. } | E::MessageAnchor { .. } => {}
             _ => return,
         }
         if matches!(event, E::UserMessage { .. }) || self.turns.is_empty() {
