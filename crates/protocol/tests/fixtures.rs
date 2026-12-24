@@ -25,7 +25,7 @@ use agent_chat_protocol::event::{
 
 /// TS 側の union が持つべき kind。variant を足したらここも足す
 /// （fixture の網羅 assert が落ちて気付く）。
-const EXPECTED_KINDS: [&str; 33] = [
+const EXPECTED_KINDS: [&str; 37] = [
     "codex_permission_state",
     "codex_permission_applied",
     "codex_requests",
@@ -51,6 +51,10 @@ const EXPECTED_KINDS: [&str; 33] = [
     "tool_call_update",
     "subagent_message",
     "subagent_task",
+    "shell_task",
+    "engine_status",
+    "thinking_tokens",
+    "turn_outcome",
     "plan",
     "turn_completed",
     "now_line",
@@ -286,6 +290,67 @@ fn fixtures() -> Vec<(&'static str, ConversationEvent)> {
                 tool_uses: Some(1),
                 duration_ms: Some(1122),
                 summary: Some("要約".into()),
+            },
+        ),
+        (
+            "shell_task_minimal",
+            ConversationEvent::ShellTask {
+                task_id: "b1".into(),
+                tool_use_id: None,
+                status: "killed".into(),
+                description: None,
+                backgrounded: None,
+                duration_ms: None,
+                summary: None,
+            },
+        ),
+        (
+            "shell_task_full",
+            ConversationEvent::ShellTask {
+                task_id: "b1".into(),
+                tool_use_id: Some("toolu_04".into()),
+                status: "failed".into(),
+                description: Some("fail job".into()),
+                backgrounded: Some(true),
+                duration_ms: Some(9015),
+                summary: Some("Background command \"fail job\" failed with exit code 3".into()),
+            },
+        ),
+        (
+            "engine_status",
+            ConversationEvent::EngineStatus {
+                status: Some("requesting".into()),
+            },
+        ),
+        (
+            "engine_status_cleared",
+            ConversationEvent::EngineStatus { status: None },
+        ),
+        (
+            "thinking_tokens",
+            ConversationEvent::ThinkingTokens {
+                estimated_tokens: 219,
+            },
+        ),
+        (
+            "turn_outcome_minimal",
+            ConversationEvent::TurnOutcome {
+                terminal_reason: None,
+                stop_reason: None,
+                duration_ms: Some(5),
+                permission_denials: Vec::new(),
+            },
+        ),
+        (
+            "turn_outcome_full",
+            ConversationEvent::TurnOutcome {
+                terminal_reason: Some("completed".into()),
+                stop_reason: Some("end_turn".into()),
+                duration_ms: Some(2354),
+                permission_denials: vec![agent_chat_protocol::PermissionDenial {
+                    tool_name: "Bash".into(),
+                    tool_use_id: Some("toolu_05".into()),
+                }],
             },
         ),
         (
