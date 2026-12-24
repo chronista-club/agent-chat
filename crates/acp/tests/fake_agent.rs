@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use agent_chat_acp::{
     AcpClientHost, Connector, HistoryLimits, HostError, HostOptions, LoadFallback,
-    PermissionDecision, PromptImage,
+    PermissionDecision, PromptImage, fork_session_with,
 };
 use agent_chat_protocol::{ConversationEvent as E, TurnUsage};
 use agent_client_protocol::{Channel, RawJsonRpcMessage, RawJsonRpcParams, TransportFrame};
@@ -58,6 +58,12 @@ struct Script {
     after_load: Vec<Value>,
     after_new: Vec<Value>,
     init_meta: Value,
+    /// initialize の応答の `agentCapabilities`（`loadSession` に足す分）。
+    capabilities: Value,
+    /// `session/fork` に答えない。
+    fork_hang: bool,
+    /// `session/close` を error にする。
+    close_error: bool,
     /// new / load の応答に付ける `_meta`。
     session_meta: Value,
     new_commands: Option<Value>,
@@ -111,10 +117,38 @@ async fn fake_agent(mut peer: Channel, mut script: Script, log: Log) {
                         if script.hang {
                             continue;
                         }
+                        let mut capabilities = json!({"loadSession": true});
+                        if let Some(extra) = script.capabilities.as_object() {
+                            capabilities.as_object_mut().unwrap().extend(extra.clone());
+                        }
                         Ok(
-                            json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}, "_meta": script.init_meta}),
+                            json!({"protocolVersion": 1, "agentCapabilities": capabilities, "_meta": script.init_meta}),
                         )
                     }
+                    "session/fork" if script.fork_hang => continue,
+                    // 知らない messageId は -32602（agy 1.6.4 の実測）。
+                    "session/fork"
+                        if p.pointer("/_meta/jetbrains/air/fork/messageId")
+                            == Some(&json!("unknown")) =>
+                    {
+                        Err(agent_client_protocol::Error::invalid_params())
+                    }
+                    "session/fork" => {
+                        send(
+                            &peer,
+                            RawJsonRpcMessage::response(
+                                request.id.clone(),
+                                Ok(json!({"sessionId": "fork-1", "configOptions": script.config})),
+                            ),
+                        );
+                        // agy は fork の直後に、新しい会話の id で状態を通知する。
+                        update(&peer, "fork-1", &usage(1, 10));
+                        continue;
+                    }
+                    "session/close" if script.close_error => {
+                        Err(agent_client_protocol::Error::internal_error())
+                    }
+                    "session/close" => Ok(json!({})),
                     "session/new" => {
                         session = "new-1".to_string();
                         send(
@@ -3483,4 +3517,299 @@ async fn session_meta_is_passed_from_new_and_load() {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0]["antigravity"], meta["antigravity"]);
     }
+}
+
+/// agy 1.6.4 の `initialize` の能力（fork と additionalDirectories、`_meta.antigravity`）。
+fn agy_capabilities() -> Value {
+    json!({
+        "sessionCapabilities": {"fork": {}, "close": {}, "additionalDirectories": {}},
+        "_meta": {"antigravity": {"systemPrompt": {"append": true}}},
+    })
+}
+
+fn agent_step(text: &str, id: &str) -> Value {
+    json!({"sessionUpdate": "agent_message_chunk", "messageId": id, "content": {"type": "text", "text": text}})
+}
+fn anchor(id: &str) -> E {
+    E::MessageAnchor {
+        message_id: id.into(),
+    }
+}
+
+/// new / load のどちらにも、追記・追加の作業 root・MCP を同じ形で載せる。
+#[tokio::test]
+async fn session_context_is_sent_on_new_and_load() {
+    use agent_client_protocol::v1::schema::{EnvVariable, McpServer, McpServerStdio};
+    for (method, options) in [
+        ("session/new", HostOptions::default()),
+        ("session/load", resume("s-1")),
+    ] {
+        let f = start(
+            vec![Script {
+                capabilities: agy_capabilities(),
+                ..Script::default()
+            }],
+            HostOptions {
+                system_prompt_append: Some("追記".into()),
+                additional_directories: vec![PathBuf::from("/other")],
+                mcp_servers: vec![McpServer::Stdio(
+                    McpServerStdio::new("vp", "/bin/vp")
+                        .args(vec!["mcp".into()])
+                        .env(vec![EnvVariable::new("VP_LANE", "lead")]),
+                )],
+                ..options
+            },
+        );
+        f.host.history().await.unwrap();
+        let sent = &f.params_of(method)[0];
+        assert_eq!(sent["cwd"], "/work");
+        assert_eq!(
+            sent["_meta"],
+            json!({"antigravity": {"systemPrompt": {"append": "追記"}}})
+        );
+        assert_eq!(sent["additionalDirectories"], json!(["/other"]));
+        assert_eq!(
+            sent["mcpServers"],
+            json!([{"name": "vp", "command": "/bin/vp", "args": ["mcp"],
+                    "env": [{"name": "VP_LANE", "value": "lead"}]}])
+        );
+    }
+}
+
+/// 既定では何も足さない。能力を名乗らない agent には追加の作業 root を送らない。
+#[tokio::test]
+async fn session_context_is_absent_by_default_and_gated_by_capability() {
+    for options in [
+        HostOptions::default(),
+        HostOptions {
+            additional_directories: vec![PathBuf::from("/other")],
+            ..HostOptions::default()
+        },
+    ] {
+        let f = start(vec![Script::default()], options);
+        f.host.history().await.unwrap();
+        let sent = &f.params_of("session/new")[0];
+        assert!(sent.get("_meta").is_none_or(Value::is_null), "{sent}");
+        assert!(sent.get("additionalDirectories").is_none(), "{sent}");
+        assert_eq!(sent["mcpServers"], json!([]));
+    }
+}
+
+/// fork は同じ cwd で行い、新しい会話をこの process から手放してから id を返す。
+#[tokio::test]
+async fn fork_session_branches_and_releases_the_new_session() {
+    let mut f = start(
+        vec![Script {
+            capabilities: agy_capabilities(),
+            ..Script::default()
+        }],
+        resume("s-1"),
+    );
+    assert_eq!(f.host.fork_session(None).await.unwrap(), "fork-1");
+    assert_eq!(f.host.fork_session(Some("step-3")).await.unwrap(), "fork-1");
+    let forks = f.params_of("session/fork");
+    assert_eq!(forks[0]["sessionId"], "s-1");
+    assert_eq!(forks[0]["cwd"], "/work");
+    assert!(forks[0].get("_meta").is_none_or(Value::is_null));
+    // 入れ子でない形は agy が黙って無視し、最新の位置で分岐する。
+    assert_eq!(
+        forks[1]["_meta"],
+        json!({"jetbrains": {"air": {"fork": {"messageId": "step-3"}}}})
+    );
+    assert_eq!(
+        f.params_of("session/close"),
+        [
+            json!({"sessionId": "fork-1"}),
+            json!({"sessionId": "fork-1"})
+        ]
+    );
+    // 元の会話は続けられる。新しい会話への通知は混ざらない。
+    f.host.submit("続き", &[]).unwrap();
+    f.until_turn_end().await;
+    assert_eq!(f.params_of("session/prompt")[0]["sessionId"], "s-1");
+    assert_eq!(f.host.context_usage(), None);
+}
+
+#[tokio::test]
+async fn fork_session_reports_unsupported_rejected_and_busy() {
+    let f = start(vec![Script::default()], HostOptions::default());
+    assert!(matches!(
+        f.host.fork_session(None).await,
+        Err(HostError::Engine(_))
+    ));
+    assert!(
+        f.params_of("session/fork").is_empty(),
+        "能力が無ければ送らない"
+    );
+
+    // ターン指定を読まない agent に送ると、黙って最新の位置で分岐してしまう。
+    let f = start(
+        vec![Script {
+            capabilities: json!({"sessionCapabilities": {"fork": {}}}),
+            ..Script::default()
+        }],
+        HostOptions::default(),
+    );
+    assert!(f.host.fork_session(Some("step-1")).await.is_err());
+    assert!(f.params_of("session/fork").is_empty());
+    assert!(f.host.fork_session(None).await.is_ok());
+
+    let mut f = start(
+        vec![Script {
+            capabilities: agy_capabilities(),
+            close_error: true,
+            turns: [Turn {
+                updates: vec![agent_text("途中")],
+                wait_cancel: true,
+                ..Turn::default()
+            }]
+            .into(),
+            ..Script::default()
+        }],
+        HostOptions::default(),
+    );
+    assert!(matches!(
+        f.host.fork_session(Some("unknown")).await,
+        Err(HostError::Engine(_))
+    ));
+    // 手放すのに失敗しても、分岐はできている。
+    assert_eq!(f.host.fork_session(None).await.unwrap(), "fork-1");
+    assert!(!f.host.is_busy());
+    f.host.submit("長い", &[]).unwrap();
+    assert!(f.host.is_busy());
+    f.until(|e| matches!(e, E::MessageChunk { .. })).await;
+    assert_eq!(f.host.fork_session(None).await, Err(HostError::Busy));
+}
+
+#[tokio::test]
+async fn fork_session_times_out_without_killing_the_host() {
+    let f = start(
+        vec![Script {
+            capabilities: agy_capabilities(),
+            fork_hang: true,
+            ..Script::default()
+        }],
+        HostOptions {
+            establish_timeout: Duration::from_millis(200),
+            ..HostOptions::default()
+        },
+    );
+    assert!(matches!(
+        f.host.fork_session(None).await,
+        Err(HostError::Engine(_))
+    ));
+    assert!(!f.host.is_finished());
+}
+
+/// 別の作業 directory への分岐は、使い捨ての接続 1 本で行い、終わったら畳む。
+#[tokio::test]
+async fn fork_session_with_uses_a_throwaway_connection() {
+    let run = async |script: Script, message_id: Option<&str>| {
+        let log = Log::default();
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let connector = FakeConnector {
+            scripts: [script].into(),
+            log: Arc::clone(&log),
+            pid: None,
+            shutdowns: Arc::clone(&shutdowns),
+            drain: Duration::ZERO,
+        };
+        let result = fork_session_with(
+            connector,
+            std::path::Path::new("/new-tree"),
+            "s-1",
+            message_id,
+            Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+        let log = log.lock().unwrap().clone();
+        (result, log)
+    };
+    let agy = Script {
+        capabilities: agy_capabilities(),
+        ..Script::default()
+    };
+    let (result, log) = run(agy.clone(), Some("step-3")).await;
+    assert_eq!(result.unwrap(), "fork-1");
+    let methods: Vec<_> = log.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(methods, ["initialize", "session/fork", "session/close"]);
+    assert_eq!(log[1].1["cwd"], "/new-tree");
+    assert_eq!(
+        log[1].1["_meta"]["jetbrains"]["air"]["fork"]["messageId"],
+        "step-3"
+    );
+
+    let (result, _) = run(Script::default(), None).await;
+    assert!(matches!(result, Err(HostError::Engine(_))), "{result:?}");
+    let (result, _) = run(
+        Script {
+            fork_hang: true,
+            ..agy.clone()
+        },
+        None,
+    )
+    .await;
+    assert!(matches!(result, Err(HostError::Establish(_))), "{result:?}");
+    let (result, _) = run(Script { gone: true, ..agy }, None).await;
+    assert!(result.is_err(), "{result:?}");
+}
+
+/// 応答の `messageId` が変わるたびに、本文の前に 1 件。load の控えにも残る。
+#[tokio::test]
+async fn message_anchors_precede_each_message_when_enabled() {
+    let script = || Script {
+        replay: vec![
+            user_text("q1"),
+            agent_step("a", "step-1"),
+            agent_step("b", "step-1"),
+        ],
+        turns: [Turn {
+            updates: vec![
+                agent_step("c", "step-3"),
+                agent_step("d", "step-3"),
+                agent_step("e", "step-5"),
+                agent_text("id なし"),
+            ],
+            ..Turn::default()
+        }]
+        .into(),
+        ..Script::default()
+    };
+    let mut f = start(
+        vec![script()],
+        HostOptions {
+            message_anchors: true,
+            ..resume("s-1")
+        },
+    );
+    assert_eq!(
+        f.host.history().await.unwrap().events,
+        [user("q1"), anchor("step-1"), msg("ab")]
+    );
+    f.host.submit("q2", &[]).unwrap();
+    let live: Vec<_> = f
+        .until_turn_end()
+        .await
+        .into_iter()
+        .filter(|e| matches!(e, E::MessageAnchor { .. } | E::MessageChunk { .. }))
+        .collect();
+    assert_eq!(
+        live,
+        [
+            anchor("step-3"),
+            msg("c"),
+            msg("d"),
+            anchor("step-5"),
+            msg("e"),
+            msg("id なし")
+        ]
+    );
+
+    let f = start(vec![script()], resume("s-1"));
+    assert_eq!(
+        f.host.history().await.unwrap().events,
+        [user("q1"), msg("ab")],
+        "既定では出さない"
+    );
 }

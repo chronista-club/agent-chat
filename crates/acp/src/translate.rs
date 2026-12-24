@@ -11,7 +11,7 @@
 //!
 //! | update.sessionUpdate | ConversationEvent |
 //! |----------------------|-------------|
-//! | `agent_message_chunk`（content.type=text） | `MessageChunk`（実測） |
+//! | `agent_message_chunk`（content.type=text） | `MessageChunk`（実測）。`messageId` が変わったら、前に `MessageAnchor`（opt-in） |
 //! | `agent_thought_chunk` | `ThoughtChunk`（実測） |
 //! | `user_message_chunk` | `UserMessage`。会話中に host が出した prompt の写しを落とすのは host の仕事 |
 //! | `tool_call` | `ToolCall`（ACP 標準形 {toolCallId, title, kind, rawInput}）。status が completed / failed なら `ToolCallUpdate` も続ける（`session/load` の流れはこの形、agy 1.5.11 実測） |
@@ -139,6 +139,10 @@ pub struct AcpTranslator {
     started_tools: HashSet<String>,
     /// 直前の `user_message_chunk` の `messageId`。会話の中身の update が挟まったら消す。
     last_user_message_id: Option<String>,
+    /// 応答の `messageId` が変わるたびに [`ConversationEvent::MessageAnchor`] を出すか。
+    message_anchors: bool,
+    /// 直前に出した目印の id。
+    last_anchor: Option<String>,
     /// `invoke_subagent`（agy の子の起動）と分かった toolCallId と、その子の名前・種別。終わりの
     /// update が name / title / input を運ばなくても、結果から子の transcript を読めるように控える。
     subagent_tools: HashMap<String, (Option<String>, Option<String>)>,
@@ -163,6 +167,28 @@ pub struct UserChunk {
 impl AcpTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 応答の `messageId` を [`ConversationEvent::MessageAnchor`] で出す（既定は出さない）。
+    #[must_use]
+    pub fn with_message_anchors(mut self, enabled: bool) -> Self {
+        self.message_anchors = enabled;
+        self
+    }
+
+    /// 本文の前に置く目印。前と同じ id と、id の無い本文では出さない。
+    fn anchor(&mut self, update: &serde_json::Value) -> Option<ConversationEvent> {
+        if !self.message_anchors {
+            return None;
+        }
+        let id = update
+            .get("messageId")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty() && self.last_anchor.as_deref() != Some(*id))?;
+        self.last_anchor = Some(id.to_string());
+        Some(ConversationEvent::MessageAnchor {
+            message_id: id.to_string(),
+        })
     }
 
     /// これまでの [`Self::ingest`] で結果まで来た `invoke_subagent` の起動を取り出す（取り出した分は消える）。
@@ -267,7 +293,12 @@ impl AcpTranslator {
             "agent_message_chunk" | "agent_message" => update
                 .get("content")
                 .and_then(content_text)
-                .map(|text| vec![ConversationEvent::MessageChunk { text }])
+                .map(|text| {
+                    self.anchor(update)
+                        .into_iter()
+                        .chain([ConversationEvent::MessageChunk { text }])
+                        .collect()
+                })
                 .unwrap_or_default(),
             "agent_thought_chunk" | "agent_thought" => update
                 .get("content")

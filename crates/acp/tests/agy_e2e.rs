@@ -507,3 +507,57 @@ async fn e2e_load_real_conversation_counts() {
         host.stop();
     }
 }
+
+/// 分岐と、分岐先の load（model は呼ばない。`/usage` は agy が自分で答える）。
+///
+/// ```sh
+/// cargo test -p agent-chat-acp --test agy_e2e fork -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "実機の agy が要る（model の枠は使わない）"]
+async fn fork_in_place_and_into_another_directory() {
+    let (here, there) = (workdir("fork-here"), workdir("fork-there"));
+    let open = |cwd: &Path, resume: Option<String>| {
+        AcpClientHost::spawn(
+            launch(cwd, true),
+            HostOptions {
+                resume,
+                system_prompt_append: Some("e2e".into()),
+                additional_directories: vec![std::env::temp_dir()],
+                message_anchors: true,
+                ..HostOptions::default()
+            },
+        )
+        .expect("起動")
+    };
+    let id = |host: &AcpClientHost| match host.session_init() {
+        Some(E::SessionInit { session_id, .. }) => session_id,
+        other => panic!("SessionInit が無い: {other:?}"),
+    };
+    let parent = open(&here, None);
+    let mut events = parent.subscribe();
+    parent.history().await.expect("確定");
+    parent.submit("/usage", &[]).expect("送信");
+    turn(&mut events).await;
+    let source = id(&parent);
+
+    let same = parent.fork_session(None).await.expect("同じ directory");
+    let unknown = parent.fork_session(Some("step-9999")).await;
+    assert!(unknown.is_err(), "知らない応答: {unknown:?}");
+    // 元の会話を開いたまま、別の process で分岐する。
+    let other = agent_chat_acp::fork_session_at(
+        launch(&there, true),
+        &source,
+        None,
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("別の directory");
+    assert!(same != source && other != source && same != other);
+    for (cwd, forked) in [(&here, same), (&there, other)] {
+        let child = open(cwd, Some(forked.clone()));
+        child.history().await.expect("分岐先の load");
+        assert_eq!(id(&child), forked, "新規の会話に逃げていない");
+    }
+    assert!(!parent.is_finished());
+}

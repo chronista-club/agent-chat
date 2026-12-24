@@ -25,7 +25,7 @@ use agent_chat_protocol::event::{
 
 /// TS 側の union が持つべき kind。variant を足したらここも足す
 /// （fixture の網羅 assert が落ちて気付く）。
-const EXPECTED_KINDS: [&str; 32] = [
+const EXPECTED_KINDS: [&str; 33] = [
     "codex_permission_state",
     "codex_permission_applied",
     "codex_requests",
@@ -44,6 +44,7 @@ const EXPECTED_KINDS: [&str; 32] = [
     "codex_config",
     "codex_history",
     "user_message",
+    "message_anchor",
     "message_chunk",
     "thought_chunk",
     "tool_call",
@@ -321,6 +322,12 @@ fn fixtures() -> Vec<(&'static str, ConversationEvent)> {
                 // u64 だが JSON では number。TS は number で受ける（2^53 未満の運用値）
                 context_tokens: Some(12_345),
                 context_window: Some(200_000),
+            },
+        ),
+        (
+            "message_anchor",
+            ConversationEvent::MessageAnchor {
+                message_id: "step-3".into(),
             },
         ),
         (

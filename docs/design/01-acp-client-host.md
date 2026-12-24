@@ -328,6 +328,7 @@ pub struct HistorySnapshot {
 | `tool_call_update` | `ToolCallUpdate`（content の text と diff）。開始を見ていなければ `ToolCall` を補う |
 | `tool_call` / `tool_call_update` の `invoke_subagent`（agy） | `ToolCall` の直後に `SubagentTask`（running・background）と `SubagentMessage`（Prompt）。completed の結果から子の transcript を読み、host が追う（下の「agy の子」） |
 | `plan` | `Plan` |
+| `agent_message_chunk` の `messageId` | `HostOptions::message_anchors` なら、変わった時に本文の前へ `MessageAnchor`（下の「会話の分岐」） |
 | `available_commands_update` | `SessionInit` を出し直す。turn 中は終わりまで保留（VP design 88 §6.3） |
 | `usage_update` | 状態に持ち、`TurnCompleted` に載せる。`HostOptions::live_usage` なら `ContextUsage` も出す（下の「使用量の途中経過」） |
 | `config_option_update` / `current_mode_update` | 状態に持つ（設定面の view） |
@@ -363,6 +364,76 @@ prompt の応答は `TurnCompleted` にする（context の使用量を載せる
 - `on_session_meta`: `session/new` / `session/load` の応答の `_meta` をそのまま渡す。agy 1.6.4 の実測では
   `{"antigravity": {"tier": {"id": "g1-ultra-tier", "name": "Google AI Ultra", "upgradeUri": ""}}}`。
   `initialize` の `_meta.antigravity.tier` は `true`（能力の宣言）で、名前は入らない
+
+### 会話の分岐と、会話ごとの文脈（2026-12-24、agy 1.6.4）
+
+#### 実測した wire の形
+
+model は呼ばずに測った。「prompt に載る」は、隔離した `HOME` と手元の偽の Gemini endpoint で、agy が実際に
+送る request の中身を見て確かめた。
+
+| 渡したもの | 結果 |
+|---|---|
+| `session/fork { sessionId, cwd, mcpServers }` | `session/new` と同じ形の応答（`sessionId` は新しい id）。履歴は流れない。`cwd` / `mcpServers` を省いても通る |
+| `_meta.jetbrains.air.fork.messageId`（**入れ子**） | その応答を含む turn の直後で分岐する。知らない id は `-32602` |
+| `_meta["jetbrains.air.fork"]`（1 つの key）/ 直下の `messageId` | **エラーにならず無視され、最新の位置で分岐する** |
+| turn の最中の会話を別の process で分岐（`messageId` あり） | 指定した応答の turn の直後で正しく切れる |
+| 〃（`messageId` なし） | 答えの無い最中の発話が、最後に写る |
+| 知らない `sessionId` | `-32002` |
+| 応答の `messageId` | `agent_message_chunk` / `agent_thought_chunk` に `step-<n>`。`session/load` の流れにも同じ id で付く。`user_message_chunk` には付かない |
+| 分岐した会話を `session/close` → 別の process で `session/load` | 開ける |
+| `_meta.antigravity.systemPrompt.append`（object の中の文字列） | prompt に載る。object でない・`append` が無い時は、エラーにならず無視される |
+| 〃 を `session/new` で渡す | 会話に保存され、以後の load と、分岐した会話の prompt にも載る |
+| 〃 を `session/load` / `session/fork` で渡す | 保存された文に**足される**（置き換えではない）。その process の間だけ |
+| `additionalDirectories: ["/abs"]` | prompt の作業 root に載る。文字列や object の配列は `-32602`。相対 path と、存在しない path はエラーにならない |
+| `mcpServers` の stdio（`type` は有っても無くてもよい。`env` は `[{name, value}]`） | 起動する。同じ設定の server は、同じ process の会話の間で共有される |
+| `mcpServers` の http（`{type: "http", name, url, headers: [{name, value}]}`） | つながり、header も届く。`headers` は省いてよい |
+
+#### 別の作業 directory へは、別の process で分岐する
+
+生きている process に別の `cwd` で `session/fork` を頼むと、**元の会話と新しい会話の両方**の prompt に、
+相手の directory が作業 root として残る（`session/close` の後も、新しい process で load し直しても消えない）。
+同じ `cwd` で分岐してから別の `cwd` で load しても、新しい会話に元の directory が残る。目的の directory で
+起動した別の process に分岐させた時だけ、どちらも汚れない。元の会話を別の process が開いたままでもよい。
+
+そのため口を 2 つに分けた:
+
+- `AcpClientHost::fork_session(message_id)`: 生きている接続で、**同じ directory** に分岐する。`cwd` を引数に
+  持たない（汚す呼び方を書けないように）。turn の最中と待ちの発話がある間は `Busy`
+- `fork_session_at(launch, session_id, message_id, timeout)`: `launch.cwd` で使い捨ての process を起動して
+  分岐し、止める
+
+どちらも、新しい会話を `session/close` で手放してから id を返す。呼び手は別の host の `HostOptions::resume` で
+開く。手放すのに失敗した時は、log に出して id を返す。会話が欠けるのは、他の書き手が進めた後に古い process が
+**発話を送った**時（上の実測）で、分岐に使った process は新しい会話の id を捨てていて発話を送らない。
+書き手は開いた側の 1 つだけなので、失敗にして分岐した会話を行方不明にするより、開けるようにする。
+
+- `sessionCapabilities.fork` を名乗らない engine には送らず `Err`
+- 応答を指定した分岐は、`agentCapabilities._meta.antigravity` を名乗る engine にだけ送る。専用の宣言が無く、
+  読まない engine は黙って最新の位置で分岐するため
+- fork の要求に `mcpServers` と追記は載せない。すぐ手放す会話のために MCP を起動することになり、しかも
+  元の会話の身元でつながる。分岐先の host が load で自分の分を渡す
+
+#### `MessageAnchor`（応答の id）
+
+`HostOptions::message_anchors`（既定 false）が true の時だけ、応答の `messageId` が変わるたびに、その本文の
+前に `MessageAnchor { message_id }` を 1 件出す。控えにも入るので、開き直しても分岐の起点を指定できる。
+`MessageChunk` に field を足さないのは、それを組み立てている consumer（GFP）の build を壊さないため。
+
+#### `HostOptions` の追加（どれも既定は「無し」）
+
+- `system_prompt_append`: `session/new` と `session/load` に載せる。上の表のとおり、保存された古い文に足される
+  ので、会話や起動ごとに変わる値（lane 名など）を書く時は、古い値と並んでも正しく読める文にするのは呼び手の仕事
+- `additional_directories`: `sessionCapabilities.additionalDirectories` を名乗る engine にだけ送る。存在するかは
+  呼び手が確かめる
+- `mcp_servers`: SDK の `McpServer` の型。`env` を map で書くような形の誤りを型で防ぐ
+
+#### 確かめていないこと
+
+- turn の途中で steer した会話で、その前の応答を指定した時、steer の後の応答まで写るか（agy は「turn の
+  直後」で切るので、写る可能性がある）
+- 会話の圧縮（`/compact`）の後に、古い `step-<n>` で分岐できるか
+- agy 以外の engine の `session/fork`
 
 ## Implementation
 
